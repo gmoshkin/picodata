@@ -209,7 +209,7 @@ macro_rules! define_rpc_request {
         $(( $($res_unnamed_fields:tt)* );)?
     ) => {
         $(#[$proc_meta])*
-        #[::tarantool::proc(packed_args)]
+        #[::tarantool::proc(packed_args, debug)]
         fn $proc($_r: $_request) -> $result {
             $($proc_body)*
         }

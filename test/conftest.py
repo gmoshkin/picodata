@@ -713,7 +713,7 @@ class Instance:
                 connect_now=True,
                 fetch_schema=False,
             )
-        except Exception as e:
+        except ConnectionResetError as e:
             self.check_process_alive()
             # if process is dead, the above call will raise an exception
             # otherwise we raise the original exception
@@ -738,7 +738,7 @@ class Instance:
                 result = conn.call(fn, args)
                 log.info(f"{self.name or self.port} RPC CALL {fn} result: {clamp_for_logs(result)}", stacklevel=2)
                 return result
-        except Exception as e:
+        except ConnectionResetError as e:
             log.error(f"{self.name or self.port} RPC CALL {fn} failed: {e}", stacklevel=2)
             self.check_process_alive()
             raise e from e
@@ -762,7 +762,7 @@ class Instance:
                     stacklevel=2,
                 )
                 return result
-        except Exception as e:
+        except ConnectionResetError as e:
             log.error(f"{self.name or self.port} RPC EVAL `{short_expr}` failed: {e}", stacklevel=2)
             self.check_process_alive()
             raise e from e
@@ -845,7 +845,7 @@ class Instance:
             if strip_metadata and "rows" in result:
                 return result["rows"]
             return result
-        except Exception as e:
+        except ConnectionResetError as e:
             log.error(f"{self.name or self.port} RPC SQL to `{short_sql}` failed: {e}", stacklevel=2)
             self.check_process_alive()
             raise e from e
@@ -1737,6 +1737,7 @@ CLUSTER_COLORS = (
 @dataclass
 class Cluster:
     binary_path: str
+    # TODO: rename to `name`
     id: str
     data_dir: str
     base_host: str

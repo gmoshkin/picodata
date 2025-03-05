@@ -560,6 +560,16 @@ pub(super) fn action_plan<'i>(
     }
 
     ////////////////////////////////////////////////////////////////////////////
+    // nuke replicaset
+
+    // TODO:
+    // - find a ToBeNuked replicaset who's instances have all been Expelled
+    // - disable the rebalancer
+    // - determine the number of buckets to be recreated:
+    //   - we can't go to the nuked instance, because it's dead
+    //   - have to go to the rest of the masters
+
+    ////////////////////////////////////////////////////////////////////////////
     // expel instance
     let target = instances
         .iter()

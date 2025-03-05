@@ -2,6 +2,7 @@ use crate::cli::args;
 use crate::cli::connect::determine_credentials_and_connect;
 use crate::error_code::ErrorCode;
 use crate::rpc::expel::redirect::proc_expel_redirect;
+use crate::rpc::expel::ExpelKind;
 use crate::rpc::expel::Request as ExpelRequest;
 use crate::tlog;
 use crate::traft::error::Error;
@@ -12,7 +13,6 @@ use tarantool::network::client::AsClient;
 
 pub async fn tt_expel(args: args::Expel) -> Result<(), Error> {
     let timeout = Duration::from_secs(args.timeout);
-    let deadline = fiber::clock().saturating_add(timeout);
     let (client, _) = determine_credentials_and_connect(
         &args.peer_address,
         Some("admin"),
@@ -21,12 +21,16 @@ pub async fn tt_expel(args: args::Expel) -> Result<(), Error> {
         timeout,
     )?;
 
-    let timeout = deadline.duration_since(fiber::clock());
     let force = args.force;
+    let kind = if force {
+        ExpelKind::Force
+    } else {
+        ExpelKind::Soft
+    };
     let req = ExpelRequest {
         cluster_name: args.cluster_name,
         instance_uuid: args.instance_uuid.clone(),
-        force,
+        kind: kind.into(),
         timeout,
     };
     let res = fiber::block_on(client.call(crate::proc_name!(proc_expel_redirect), &req));

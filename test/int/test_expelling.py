@@ -9,6 +9,9 @@ from conftest import (
     log_crawler,
     CommandFailed,
     picodata_expel,
+    TarantoolError,
+    ErrorCode,
+    assert_starts_with,
 )
 
 
@@ -338,3 +341,53 @@ rerun with --force if you still want to expel the instance"""
     )
     assert storage_2_state != "expelled"
     assert storage_2_old_uuid != storage_2_new_uuid
+
+
+def test_expel_backwards_compatibility_XXX(cluster: Cluster):
+    cluster.set_service_password("secret")
+    [i1] = cluster.deploy(instance_count=1)
+
+    #
+    # Check that request arguments parsing works
+    #
+
+    # Check completely wrong arguments
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", 420, 69)
+    assert e.value.args[0] == "ER_PROC_C"
+    assert_starts_with(e.value.args[1], "failed to decode tuple: invalid type")
+
+    invalid_uuid = "random-uuid"
+    error_arguments_ok_but_instance_lookup_failed = (
+        ErrorCode.NoSuchInstance,
+        'instance with uuid "random-uuid" not found',
+    )
+    # Note: this is how serde serializes std::time::Duration
+    timeout = [5, 0]
+
+    #
+    # picodata-25.1 version of arguments
+    #
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", cluster.id, invalid_uuid, False, timeout)
+    # This error means arguments parsed correctly, and instance lookup failed
+    assert e.value.args[:2] == error_arguments_ok_but_instance_lookup_failed
+
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", cluster.id, invalid_uuid, True, timeout)
+    assert e.value.args[:2] == error_arguments_ok_but_instance_lookup_failed
+
+    #
+    # picodata-25.2+ version of arguments
+    #
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", cluster.id, invalid_uuid, "Soft", timeout)
+    assert e.value.args[:2] == error_arguments_ok_but_instance_lookup_failed
+
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", cluster.id, invalid_uuid, "Force", timeout)
+    assert e.value.args[:2] == error_arguments_ok_but_instance_lookup_failed
+
+    with pytest.raises(TarantoolError) as e:
+        i1.call(".proc_expel_redirect", cluster.id, invalid_uuid, "Nuke", timeout)
+    assert e.value.args[:2] == error_arguments_ok_but_instance_lookup_failed

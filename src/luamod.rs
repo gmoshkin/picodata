@@ -9,6 +9,7 @@ use crate::plugin::InheritOpts;
 use crate::plugin::PluginIdentifier;
 use crate::plugin::TopologyUpdateOpKind;
 use crate::rpc;
+use crate::rpc::expel::ExpelKind;
 use crate::schema::{self, ADMIN_ID};
 use crate::sync;
 #[allow(unused_imports)]
@@ -743,12 +744,17 @@ pub(crate) fn setup() {
                 let raft_storage = &node.raft_storage;
                 let instance = node.storage.instances.get(&instance_name)?;
                 let cluster_name = raft_storage.cluster_name()?;
+                let kind = if force {
+                    ExpelKind::Force
+                } else {
+                    ExpelKind::Soft
+                };
                 fiber::block_on(rpc::network_call_to_leader(
                     crate::proc_name!(rpc::expel::proc_expel),
                     &rpc::expel::Request {
                         instance_uuid: instance.uuid,
                         cluster_name,
-                        force,
+                        kind: kind.into(),
                         timeout,
                     },
                 ))?;

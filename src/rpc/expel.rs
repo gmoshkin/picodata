@@ -43,7 +43,7 @@ crate::define_rpc_request! {
         }
         let instance_name = &instance.name;
 
-        if !req.force && !has_states!(instance, Offline -> Offline) {
+        if !req.force() && !has_states!(instance, Offline -> Offline) {
             let current = instance.current_state.variant;
             let target = instance.target_state.variant;
             let state_repr = if current != target {
@@ -54,7 +54,7 @@ crate::define_rpc_request! {
             return Err(BoxError::new(ErrorCode::ExpelNotAllowed, format!("attempt to expel instance '{instance_name}' which is not Offline, but {state_repr}")).into());
         }
 
-        if !req.force {
+        if !req.force() {
             let replicaset = topology_ref.replicaset_by_uuid(&instance.replicaset_uuid)?;
             if instance.name == replicaset.current_master_name
                 || instance.name == replicaset.target_master_name
@@ -70,6 +70,7 @@ crate::define_rpc_request! {
         // Must not hold this reference across yields
         drop(topology_ref);
 
+        // nuke should set replicaset's state here to ToBeNuked
         handle_update_instance_request_and_wait(req, timeout)?;
 
         Ok(Response {})
@@ -81,11 +82,44 @@ crate::define_rpc_request! {
     pub struct Request {
         pub cluster_name: String,
         pub instance_uuid: String,
-        pub force: bool,
+        /// After 26.1 this should be changed to just [`ExpelKind`].
+        pub kind: BackwardsCompatibilityHack,
         pub timeout: Duration,
     }
 
     pub struct Response {}
+}
+
+impl Request {
+    fn force(&self) -> bool {
+        matches!(
+            self.kind,
+            BackwardsCompatibilityHack::Force(true)
+                | BackwardsCompatibilityHack::Kind(ExpelKind::Force)
+        )
+    }
+}
+
+/// This is a special hack to preserve backwards compatibility with arguments of
+/// picodata-25.1 version.
+#[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize)]
+#[serde(untagged)]
+pub enum BackwardsCompatibilityHack {
+    Force(bool),
+    Kind(ExpelKind),
+}
+
+impl From<ExpelKind> for BackwardsCompatibilityHack {
+    fn from(kind: ExpelKind) -> Self {
+        Self::Kind(kind)
+    }
+}
+
+#[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize)]
+pub enum ExpelKind {
+    Soft,
+    Force,
+    Nuke,
 }
 
 pub mod redirect {
@@ -132,5 +166,49 @@ pub mod redirect {
         /// leader.
         pub struct Request(pub super::Request);
         pub struct Response {}
+    }
+}
+
+mod tests {
+    use super::*;
+
+    use crate::instance::Instance;
+    use crate::storage::Catalog;
+    use crate::traft;
+    use crate::traft::network::ConnectionPool;
+
+    #[::tarantool::test]
+    async fn XXX() {
+        let data =
+            b"\x94\xaccluster-name\xd9\x248ccb904f-1f0f-47e0-9465-6293cafee7ec\xc2\x92\x05\x00";
+        let request: Request = tarantool::tuple::Decode::decode(data).unwrap();
+        dbg!(request);
+
+        // let storage = Catalog::for_tests();
+        // let pool = ConnectionPool::new(storage.clone(), Default::default());
+        // let l = ::tarantool::lua_state();
+        // let listen: String = l.eval("return box.info.listen").unwrap();
+
+        // let instance = Instance {
+        //     raft_id: 1337,
+        //     ..Instance::default()
+        // };
+        // storage.instances.put(&instance).unwrap();
+        // storage
+        //     .peer_addresses
+        //     .put(instance.raft_id, &listen, &traft::ConnectionType::Iproto)
+        //     .unwrap();
+        // crate::init_handlers();
+
+        // let result = pool
+        //     .call(
+        //         &instance.raft_id,
+        //         crate::proc_name!(proc_expel),
+        //         &Request {},
+        //         None,
+        //     )
+        //     .unwrap()
+        //     .await
+        //     .unwrap();
     }
 }
