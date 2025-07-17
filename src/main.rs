@@ -13,6 +13,7 @@ fn main() -> ! {
         Picodata::Status(args) => cli::status::main(args),
         Picodata::Connect(args) => cli::connect::main(args),
         Picodata::Admin(args) => cli::admin::main(args),
+        Picodata::Version(args) => cli::version::main(args),
         Picodata::Config(cli::args::Config::Default(args)) => cli::default_config::main(args),
         Picodata::Plugin(args) => cli::plugin::main(args),
     }

@@ -21,6 +21,7 @@ pub enum Picodata {
     Connect(Connect),
     Admin(Admin),
     Status(Status),
+    Version(Version),
     #[clap(subcommand)]
     Config(Config),
     #[clap(subcommand)]
@@ -751,3 +752,11 @@ pub struct ServiceConfigUpdate {
     /// is printed to a user.
     pub service_names: Option<Vec<String>>,
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// Version
+////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Debug, Parser, PartialEq)]
+#[clap(about = "Print version information")]
+pub struct Version {}
