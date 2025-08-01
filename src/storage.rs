@@ -14,6 +14,7 @@ use tarantool::tlua;
 use tarantool::tuple::{DecodeOwned, KeyDef, ToTupleBuffer};
 use tarantool::tuple::{RawBytes, Tuple};
 
+use crate::catalog::buckets::Buckets;
 use crate::catalog::governor_queue::GovernorQueue;
 use crate::catalog::user_audit_policy::PicoUserAuditPolicy;
 use crate::config::{self, AlterSystemParameters};
@@ -141,7 +142,8 @@ pub fn storage_is_initialized() -> bool {
 /// 530 - _pico_plugin_config
 /// 531 - _pico_db_config
 /// 532 - _bucket
-/// 533 or first available space id - can be used in tests (testplug)
+/// 533 - _pico_bucket
+/// 534 or first available space id - can be used in tests (testplug)
 ////////////////////////////////////////////////////////////////////////////////
 pub const SYSTEM_TABLES_ID_RANGE: RangeInclusive<u32> = 512..=SPACE_ID_INTERNAL_MAX;
 
@@ -250,6 +252,7 @@ impl Catalog {
             DbConfig::TABLE_ID => Some(DbConfig::TABLE_NAME),
             GovernorQueue::TABLE_ID => Some(GovernorQueue::TABLE_NAME),
             PicoUserAuditPolicy::TABLE_ID => Some(PicoUserAuditPolicy::TABLE_NAME),
+            Bucket::TABLE_ID => Some(Bucket::TABLE_NAME),
             _ => None,
         }
     }
