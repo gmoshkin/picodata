@@ -2,6 +2,18 @@ local pico = {}
 local help = {}
 setmetatable(pico, help)
 
+function unfuck(t)
+    if type(t) ~= 'table' then
+        return t
+    end
+
+    setmetatable(t, {})
+    for k, v in pairs(t) do
+        unfuck(v)
+    end
+    return t
+end
+
 local fiber = require 'fiber'
 local log = require 'log'
 local utils = require('internal.utils')

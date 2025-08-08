@@ -2254,6 +2254,7 @@ class Cluster:
         backup_dir: Path | None = None,
         log_to_console: bool | None = None,
         log_to_file: bool | None = None,
+        timeout: int | float = 30,
     ) -> Instance:
         """Add an `Instance` into the list of instances of the cluster and wait
         for it to attain Online grade unless `wait_online` is `False`.
@@ -2329,7 +2330,7 @@ class Cluster:
 
         if wait_online:
             instance.start()
-            instance.wait_online()
+            instance.wait_online(timeout=timeout)
 
         return instance
 

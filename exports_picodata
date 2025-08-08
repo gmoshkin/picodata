@@ -18,6 +18,7 @@ proc_apply_schema_change
 proc_apply_backup
 proc_backup_abort_clear
 proc_before_online
+proc_bucket_rebalancing
 proc_cas
 proc_cas_v2
 proc_disable_service

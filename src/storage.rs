@@ -185,6 +185,7 @@ pub struct Catalog {
     pub db_config: DbConfig,
     pub governor_queue: GovernorQueue,
     pub users_audit_policies: PicoUserAuditPolicy,
+    pub buckets: Buckets,
 }
 
 /// Id of system table `_bucket`. Note that we don't add in to `Clusterwide`
@@ -227,6 +228,7 @@ impl Catalog {
             db_config: DbConfig::new()?,
             governor_queue: GovernorQueue::new()?,
             users_audit_policies: PicoUserAuditPolicy::new()?,
+            buckets: Buckets::new()?,
             snapshot_cache: Default::default(),
             login_attempts: Default::default(),
         })
@@ -252,7 +254,7 @@ impl Catalog {
             DbConfig::TABLE_ID => Some(DbConfig::TABLE_NAME),
             GovernorQueue::TABLE_ID => Some(GovernorQueue::TABLE_NAME),
             PicoUserAuditPolicy::TABLE_ID => Some(PicoUserAuditPolicy::TABLE_NAME),
-            Bucket::TABLE_ID => Some(Bucket::TABLE_NAME),
+            Buckets::TABLE_ID => Some(Buckets::TABLE_NAME),
             _ => None,
         }
     }
@@ -1745,9 +1747,9 @@ impl ToEntryIter<MP_SERDE> for Replicasets {
 // trait bounds so we have to rely on const generics to allow
 // both encode implementations.
 /// Msgpack encoder/decoder implementation.
-type MpImpl = bool;
+pub type MpImpl = bool;
 /// rmp-serde based implementation.
-const MP_SERDE: MpImpl = false;
+pub const MP_SERDE: MpImpl = false;
 /// Custom implementation from [`::tarantool::msgpack`]
 const MP_CUSTOM: MpImpl = true;
 

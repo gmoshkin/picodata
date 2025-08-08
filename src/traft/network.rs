@@ -34,6 +34,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
+use tarantool::error::TarantoolErrorCode;
 use tarantool::network::client::tls;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(3);

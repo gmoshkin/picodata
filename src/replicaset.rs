@@ -62,6 +62,12 @@ pub struct Replicaset {
 
     /// Vclock of the current master at the moment it was promoted.
     pub promotion_vclock: Vclock,
+
+    /// TODO ocd
+    pub current_bucket_distribution_version: u64,
+
+    /// TODO doc
+    pub target_bucket_distribution_version: u64,
 }
 impl Encode for Replicaset {}
 
@@ -94,6 +100,8 @@ impl Replicaset {
             current_config_version: 0,
             target_config_version: 0,
             promotion_vclock: Vclock::from([]),
+            current_bucket_distribution_version: 0,
+            target_bucket_distribution_version: 0,
         }
     }
 
@@ -113,6 +121,8 @@ impl Replicaset {
             Field::from(("current_config_version", FieldType::Unsigned)),
             Field::from(("target_config_version", FieldType::Unsigned)),
             Field::from(("promotion_vclock", FieldType::Map)),
+            Field::from(("current_bucket_distribution_version", FieldType::Unsigned)),
+            Field::from(("target_bucket_distribution_version", FieldType::Unsigned)),
         ]
     }
 
@@ -152,6 +162,8 @@ impl Replicaset {
             current_config_version: 13,
             target_config_version: 13,
             promotion_vclock: Vclock::from([420, 69105]),
+            current_bucket_distribution_version: 37,
+            target_bucket_distribution_version: 37,
         }
     }
 }

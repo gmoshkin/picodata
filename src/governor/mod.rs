@@ -22,6 +22,7 @@ use crate::rpc::replication::proc_replication;
 use crate::rpc::replication::proc_replication_demote;
 use crate::rpc::replication::proc_replication_sync;
 use crate::rpc::sharding::bootstrap::proc_sharding_bootstrap;
+use crate::rpc::sharding::proc_bucket_rebalancing;
 use crate::rpc::sharding::proc_sharding;
 use crate::rpc::sharding::proc_wait_bucket_count;
 use crate::schema::ADMIN_ID;
@@ -229,6 +230,7 @@ impl Loop {
         }
 
         let node = global().expect("must be initialized");
+        let topology_ref = node.topology_cache.get();
 
         let v: f64 = storage
             .db_config
@@ -350,6 +352,7 @@ impl Loop {
             cluster_name,
             cluster_uuid,
             sentinel_status,
+            &topology_ref,
             &instances,
             &existing_fds,
             &peer_addresses,
@@ -371,6 +374,10 @@ impl Loop {
             pending_catalog_version,
             backoff_manager,
         );
+
+        // Must be dropped before yielding
+        drop(topology_ref);
+
         let plan = unwrap_ok_or!(plan,
             Err(e) => {
                 tlog!(Warning, "failed constructing an action plan: {e}");
@@ -714,6 +721,59 @@ impl Loop {
                     async {
                         let deadline = fiber::clock().saturating_add(raft_op_timeout);
                         cas::compare_and_swap_local(&cas, deadline)?.no_retries()?;
+                    }
+                }
+            }
+
+            Plan::ChangeBucketDistribution(ChangeBucketDistribution { cas }) => {
+                set_status!("update bucket distribution");
+                governor_substep! {
+                    "proposing bucket distribution changes"
+                    async {
+                        let deadline = fiber::clock().saturating_add(raft_op_timeout);
+                        cas::compare_and_swap_local(&cas, deadline)?.no_retries()?;
+                    }
+                }
+            }
+
+            Plan::BucketRebalancing(BucketRebalancing { targets, rpc }) => {
+                set_status!("bucket rebalancing");
+                let mut all_done = false;
+                governor_substep! {
+                    "rebalancing sharding buckets"
+                    async {
+                        let mut fs = vec![];
+                        for master_name in &targets {
+                            tlog!(Info, "calling proc_bucket_rebalancing"; "instance_name" => %master_name);
+
+                            let resp = pool.call(master_name, proc_name!(proc_bucket_rebalancing), &rpc, rpc_timeout)?;
+                            fs.push(async move {
+                                match resp.await {
+                                    Ok(resp) => {
+                                        if resp.done {
+                                            tlog!(Info, "bucket rebalancing finished on master {master_name}");
+                                        }
+                                        Ok(resp)
+                                    }
+                                    Err(e) => {
+                                        tlog!(Warning, "failed calling proc_bucket_rebalancing: {e}";
+                                            "instance_name" => %master_name
+                                        );
+                                        Err(e)
+                                    }
+                                }
+                            });
+                        }
+                        let responses = try_join_all(fs).await?;
+
+                        all_done = responses.iter().all(|r| r.done);
+                        if all_done {
+                            tlog!(Info, "bucket rebalancing finished");
+                            // Governor doesn't update anything in global
+                            // tables, because masters do it on their own
+                        } else {
+                            tlog!(Info, "bucket rebalancing is still in progress");
+                        }
                     }
                 }
             }

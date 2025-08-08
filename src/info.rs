@@ -12,7 +12,10 @@ use crate::traft::RaftId;
 use crate::traft::RaftIndex;
 use crate::traft::RaftTerm;
 use crate::vshard::VshardConfig;
+use smol_str::format_smolstr;
+use smol_str::SmolStr;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use tarantool::error::BoxError;
 use tarantool::fiber;
 use tarantool::proc;
@@ -322,6 +325,15 @@ pub struct InternalInfo<'a> {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sentinel_fail_streak: Option<SerializableFailStreakInfo>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebalance_applier_status: Option<SmolStr>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebalance_applier_status_version: Option<u64>,
+
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub rebalance_applier_copying_ranges: HashMap<SmolStr, Vec<(u64, u64)>>,
 }
 
 impl tarantool::tuple::Encode for InternalInfo<'_> {}
@@ -360,6 +372,14 @@ impl InternalInfo<'static> {
 
         if let Some(fail_streak) = &sentinel.fail_streak {
             info.sentinel_fail_streak = Some(SerializableFailStreakInfo::new(fail_streak));
+        }
+
+        let (rebalance_applier_status, version) = node.rebalance_applier_loop.actual_status.get();
+        if !rebalance_applier_status.is_idle() {
+            let rebalance_applier = node.rebalance_applier_loop.state.borrow();
+            info.rebalance_applier_status = Some(format_smolstr!("{rebalance_applier_status:?}"));
+            info.rebalance_applier_status_version = Some(version);
+            info.rebalance_applier_copying_ranges = rebalance_applier.copying.clone();
         }
 
         info

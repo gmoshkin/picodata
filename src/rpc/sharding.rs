@@ -304,3 +304,30 @@ crate::define_rpc_request! {
     /// Response to [`WaitBucketCountRequest`].
     pub struct WaitBucketCountResponse {}
 }
+
+crate::define_rpc_request! {
+    fn proc_bucket_rebalancing(req: BucketRebalancingRequest) -> Result<BucketRebalancingResponse> {
+        let deadline = fiber::clock().saturating_add(req.timeout);
+        let node = node::global()?;
+        node.wait_index(req.applied, req.timeout)?;
+        node.status().check_term(req.term)?;
+
+        let done = fiber::block_on(node.rebalance_applier_loop.do_rebalancing(deadline))?;
+
+        Ok(BucketRebalancingResponse { done })
+    }
+
+    pub struct BucketRebalancingRequest {
+        /// Current term of the sender.
+        pub term: RaftTerm,
+        /// Current applied index of the sender.
+        pub applied: RaftIndex,
+        /// Request handling should not take longer than this duration.
+        pub timeout: Duration,
+    }
+
+    /// Response to [`BucketRebalancingRequest`].
+    pub struct BucketRebalancingResponse {
+        pub done: bool,
+    }
+}

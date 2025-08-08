@@ -2,17 +2,17 @@ use crate::config::SbroadType;
 use crate::pico_service::pico_service_password;
 use crate::schema::PICO_SERVICE_USER_NAME;
 use crate::traft::error::Error;
-
+use ::sql::ir::value::{EncodedValue, Value};
 use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::mem::replace;
 use std::panic::Location;
 use std::path::Path;
 use std::time::Duration;
-
-use ::sql::ir::value::{EncodedValue, Value};
 use tarantool::network::Config;
 use tarantool::session::{self, UserId};
+use tarantool::tuple::ToTupleBuffer;
+use tarantool::tuple::TupleBuffer;
 
 pub const INFINITY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
@@ -810,6 +810,175 @@ impl<'a> Lexer<'a> {
 #[inline(always)]
 fn is_alphanumeric_or_underscore(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// UpdateOps
+////////////////////////////////////////////////////////////////////////////////
+
+#[inline(always)]
+pub fn update_ops() -> UpdateOps {
+    UpdateOps::new()
+}
+
+/// A better version of [`tarantool::space::UpdateOps`]
+// TODO: move the new methods to [`tarantool::space::UpdateOps`]
+#[derive(Default, Debug, Clone)]
+pub struct UpdateOps {
+    ops: Vec<TupleBuffer>,
+}
+
+impl UpdateOps {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self { ops: vec![] }
+    }
+
+    /// Assignment operation.
+    /// Corresponds to tarantool's `{'=', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_assign<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('=', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Insertion operation.
+    /// Corresponds to tarantool's `{'!', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_insert<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('!', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Numeric addition operation.
+    /// Corresponds to tarantool's `{'+', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_add<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('+', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Numeric subtraction operation.
+    /// Corresponds to tarantool's `{'-', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_sub<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('-', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Bitwise AND operation.
+    /// Corresponds to tarantool's `{'&', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_and<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('&', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Bitwise OR operation.
+    /// Corresponds to tarantool's `{'|', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_or<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('|', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Bitwise XOR operation.
+    /// Corresponds to tarantool's `{'^', field, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline(always)]
+    pub fn into_xor<K, V>(mut self, field: K, value: V) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+        V: serde::Serialize,
+    {
+        self.ops.push(('^', field, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// Deletion operation.
+    /// Corresponds to tarantool's `{'#', field, count}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline]
+    pub fn into_delete<K>(mut self, field: K, count: usize) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+    {
+        self.ops.push(('#', field, count).to_tuple_buffer()?);
+        Ok(self)
+    }
+
+    /// String splicing operation.
+    /// Corresponds to tarantool's `{':', field, start, count, value}`.
+    ///
+    /// Field indexing is zero based (first field has index 0).
+    /// Negative indexes are offset from array's end (last field has index -1).
+    #[inline]
+    pub fn into_splice<K>(
+        mut self,
+        field: K,
+        start: isize,
+        count: usize,
+        value: &str,
+    ) -> crate::Result<Self>
+    where
+        K: serde::Serialize,
+    {
+        self.ops
+            .push((':', field, start, count, value).to_tuple_buffer()?);
+        Ok(self)
+    }
+}
+
+impl From<UpdateOps> for Vec<TupleBuffer> {
+    fn from(ops: UpdateOps) -> Self {
+        ops.ops
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

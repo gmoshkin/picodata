@@ -3,6 +3,8 @@ use super::queue::handle_governor_queue;
 use super::sharding::{handle_sharding, handle_sharding_bootstrap};
 use super::GovernorBackoffManager;
 use crate::cas;
+use crate::catalog::buckets::BucketRecord;
+use crate::catalog::buckets::Buckets;
 use crate::catalog::governor_queue::GovernorOperationDef;
 use crate::column_name;
 use crate::has_states;
@@ -17,20 +19,31 @@ use crate::schema::{
     ADMIN_ID,
 };
 use crate::sentinel::SentinelStatus;
+use crate::sharding::BucketRanges;
+use crate::sharding::TierBucketsInfo;
 use crate::storage;
 use crate::storage::{PropertyName, SystemTable};
 use crate::sync::GetVclockRpc;
 use crate::tier::Tier;
 use crate::tlog;
-use crate::traft::error::{Error, IdOfInstance};
+use crate::topology_cache::TopologyCacheRef;
+use crate::traft::error::Error;
+use crate::traft::error::IdOfInstance;
+use crate::traft::op::Ddl;
+use crate::traft::op::Dml;
+use crate::traft::op::Op;
 #[allow(unused_imports)]
 use crate::traft::op::PluginRaftOp;
-use crate::traft::op::{Ddl, Dml, Op};
-use crate::traft::{RaftId, RaftIndex, RaftTerm, Result};
+use crate::traft::Result;
+use crate::traft::{RaftId, RaftIndex, RaftTerm};
+use crate::util::update_ops;
 use crate::util::Uppercase;
 use crate::warn_or_panic;
-use std::collections::{HashMap, HashSet};
-use tarantool::space::{SpaceId, UpdateOps};
+use ::tarantool::space::UpdateOps;
+use smol_str::SmolStr;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use tarantool::space::SpaceId;
 use tarantool::vclock::Vclock;
 
 #[allow(clippy::too_many_arguments)]
@@ -40,6 +53,7 @@ pub(super) fn action_plan<'i>(
     cluster_name: &'static str,
     cluster_uuid: &'static str,
     sentinel_status: SentinelStatus,
+    topology_ref: &TopologyCacheRef,
     instances: &'i [Instance],
     existing_fds: &HashSet<Uppercase>,
     peer_addresses: &'i HashMap<RaftId, String>,
@@ -348,6 +362,12 @@ pub(super) fn action_plan<'i>(
     }
 
     ////////////////////////////////////////////////////////////////////////////
+    // proposing automatic bucket distribution changes
+    if let Some(cas) = get_bucket_distribution_changes(applied, topology_ref)? {
+        return Ok(ChangeBucketDistribution { cas }.into());
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
     // sharding on each tier, update current vshard config
     if let Some(plan) = handle_sharding(term, applied, tiers, instances, replicasets, sync_timeout)?
     {
@@ -360,6 +380,18 @@ pub(super) fn action_plan<'i>(
         return Err(Error::Other(
             "backoff manager prevented proc_sharding from running".into(),
         ));
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+    // bucket rebalancing
+    if let Some(targets) = get_bucket_rebalancing_requests(topology_ref)? {
+        let rpc = rpc::sharding::BucketRebalancingRequest {
+            term,
+            applied,
+            timeout: sync_timeout,
+        };
+
+        return Ok(BucketRebalancing { targets, rpc }.into());
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -1157,6 +1189,18 @@ pub mod stage {
             pub cas: cas::Request,
         }
 
+        pub struct ChangeBucketDistribution {
+            /// Global DML operation to `_pico_bucket` table.
+            pub cas: cas::Request,
+        }
+
+        pub struct BucketRebalancing {
+            // TODO doc
+            pub targets: Vec<InstanceName>,
+            // TODO doc
+            pub rpc: rpc::sharding::BucketRebalancingRequest,
+        }
+
         pub struct PrepareReplicasetForExpel {
             /// This replicaset is being prepared for expel. Id is only used for logging.
             pub replicaset_name: ReplicasetName,
@@ -1600,6 +1644,391 @@ pub fn get_replicaset_being_expelled<'r>(
     }
 
     None
+}
+
+// TODO move to other file
+pub fn get_bucket_distribution_changes(
+    applied: RaftIndex,
+    topology_ref: &TopologyCacheRef,
+) -> Result<Option<cas::Request>> {
+    for info in topology_ref.all_buckets_infos() {
+        if let Some(dmls) = get_bucket_distribution_changes_for_tier(info, topology_ref)? {
+            let ranges = vec![
+                // Operation should fail if we or someone else has already requested
+                // a change to this tier's bucket distribution
+                cas::Range::new(Buckets::TABLE_ID).eq([&info.tier_name]),
+            ];
+            let predicate = cas::Predicate::new(applied, ranges);
+            let op = Op::single_dml_or_batch(dmls);
+            let cas = cas::Request::new(op, predicate, ADMIN_ID)?;
+            return Ok(Some(cas));
+        }
+    }
+
+    Ok(None)
+}
+
+// TODO move to other file
+pub fn get_bucket_distribution_changes_for_tier(
+    info: &TierBucketsInfo,
+    topology_ref: &TopologyCacheRef,
+) -> Result<Option<Vec<Dml>>> {
+    let mut have_extra_buckets = HashMap::new();
+    let mut need_more_buckets = vec![];
+    let mut current_total = 0;
+    let mut calculated_total = 0;
+    tlog!(
+        Info,
+        "tier {} bucket_count_by_target_replicaset_name {:?}",
+        &info.tier_name,
+        &info.bucket_count_by_target_replicaset_name
+    );
+    let mut weight_sum = 0.0;
+    for (target_replicaset_name, _) in &info.bucket_count_by_target_replicaset_name {
+        let replicaset = topology_ref.replicaset_by_name(&target_replicaset_name)?;
+        weight_sum += replicaset.weight;
+    }
+
+    for (target_replicaset_name, current_count) in &info.bucket_count_by_target_replicaset_name {
+        current_total += *current_count;
+        let replicaset = topology_ref.replicaset_by_name(&target_replicaset_name)?;
+        let expected_count_rounded_up =
+            (replicaset.weight / weight_sum * info.total_count as f64).ceil() as u64;
+        calculated_total += expected_count_rounded_up;
+
+        let needed = expected_count_rounded_up as i64 - *current_count as i64;
+        if needed > 0 {
+            need_more_buckets.push((target_replicaset_name, needed as u64));
+        } else if needed < 0 {
+            have_extra_buckets.insert(target_replicaset_name, -needed as u64);
+        }
+    }
+
+    // Tier has no replicasets yet
+    if need_more_buckets.is_empty() && have_extra_buckets.is_empty() {
+        tlog!(Info, "nobody needs bucket changes");
+        return Ok(None);
+    }
+
+    // Fix the calculation error due to rounding in case total bucket count
+    // doesn't divide cleanly among the replicasets.
+    let mut overshot_due_to_rounding = calculated_total - info.total_count;
+    let n_replicasets = info.bucket_count_by_target_replicaset_name.len();
+    assert!(
+        (overshot_due_to_rounding as usize) < n_replicasets,
+        "{calculated_total} - {} >= {n_replicasets}",
+        info.total_count
+    );
+    let mut i = 0;
+    while i < need_more_buckets.len() && overshot_due_to_rounding != 0 {
+        let (_, needed) = &mut need_more_buckets[i];
+        *needed -= 1;
+        overshot_due_to_rounding -= 1;
+
+        if *needed == 0 {
+            need_more_buckets.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    // XXX: I'm not sure about this one
+    assert_eq!(overshot_due_to_rounding, 0);
+
+    // Buckets have not yet been distributed
+    if current_total == 0 {
+        debug_assert_eq!(info.ranges.len(), 0);
+
+        let dmls = make_initial_distribution(
+            crate::catalog::buckets::BUCKET_ID_MIN,
+            info.total_count,
+            &need_more_buckets,
+            info.tier_name.clone(),
+        )?;
+
+        return Ok(Some(dmls));
+    }
+
+    // Once bucket distribution is bootstrapped there should always be the
+    // correct number of buckets in the cluster.
+    debug_assert_eq!(current_total, info.total_count);
+
+    let dmls = make_distribution_changes(
+        topology_ref,
+        info.ranges.clone(),
+        crate::catalog::buckets::BUCKET_ID_MIN,
+        info.total_count,
+        have_extra_buckets,
+        need_more_buckets,
+    )?;
+
+    Ok(Some(dmls))
+}
+
+// TODO move to other file
+fn make_initial_distribution(
+    start: u64,
+    end: u64,
+    need_more_buckets: &[(&SmolStr, u64)],
+    tier_name: SmolStr,
+) -> Result<Vec<Dml>> {
+    let mut dmls = Vec::new();
+
+    let mut curr_start = start;
+    for (replicaset_name, needed) in need_more_buckets {
+        let bucket_id_end = curr_start + *needed - 1;
+        let new_record = BucketRecord {
+            tier_name: tier_name.clone(),
+            bucket_id_start: curr_start,
+            bucket_id_end,
+            state: SmolStr::new_static("active"),
+            current_replicaset_name: (*replicaset_name).clone(),
+            // `None` means it's the same as current one.
+            target_replicaset_name: None,
+        };
+
+        dmls.push(Dml::insert(Buckets::TABLE_ID, &new_record, ADMIN_ID)?);
+
+        curr_start = bucket_id_end + 1;
+    }
+
+    debug_assert_eq!(curr_start, end + 1);
+
+    Ok(dmls)
+}
+
+// TODO move to other file
+fn make_distribution_changes(
+    topology_ref: &TopologyCacheRef,
+    mut ranges: BucketRanges,
+    start: u64,
+    end: u64,
+    mut have_extra: HashMap<&SmolStr, u64>,
+    mut need_more: Vec<(&SmolStr, u64)>,
+) -> Result<Vec<Dml>> {
+    debug_assert!(!ranges.is_empty(), "precondition");
+
+    let mut dmls = vec![];
+    let mut affected_replicasets = HashSet::new();
+
+    //
+    // First phase: make ranges of vacant buckets from those who `have_extra`
+    //
+    while !have_extra.is_empty() {
+        // Find the smallest range among ones whose owners have extra buckets
+        let mut smallest_range_with_extra = 0;
+        let mut curr_extra = 0;
+        let mut curr_owner = None;
+        for (range, i) in ranges.iter().zip(0..) {
+            let Some(extra) = have_extra.get(range.target_replicaset_name()) else {
+                continue;
+            };
+
+            if curr_owner.is_none() || range.count() < ranges[smallest_range_with_extra].count() {
+                smallest_range_with_extra = i;
+                curr_extra = *extra;
+                curr_owner = Some(range.target_replicaset_name().clone());
+            }
+        }
+
+        let curr_owner = curr_owner.expect("precondition");
+
+        // Make a vacancy out of it
+        let mut i_vacancy = smallest_range_with_extra;
+        let range_size = ranges[i_vacancy].count();
+        let piece_size = range_size.min(curr_extra);
+
+        let prev_has_extra = i_vacancy > 0
+            && have_extra.contains_key(&ranges[i_vacancy - 1].target_replicaset_name());
+        i_vacancy = ranges.make_vacancy(
+            i_vacancy,
+            piece_size,
+            prev_has_extra,
+            &mut dmls,
+            &mut affected_replicasets,
+        )?;
+
+        if piece_size == curr_extra {
+            have_extra.remove(&curr_owner);
+        } else {
+            *have_extra.get_mut(&curr_owner).expect("it came from there") -= piece_size;
+        }
+
+        // Increase the vacant range as much as possible
+        let mut fail_safe = 10000;
+        while fail_safe > 0 {
+            fail_safe -= 1;
+
+            if i_vacancy > 0 {
+                let prev_range = &ranges[i_vacancy - 1];
+                if let Some(prev_extra) = have_extra.get_mut(prev_range.target_replicaset_name()) {
+                    let range_size = prev_range.count();
+                    let piece_size = range_size.min(*prev_extra);
+
+                    if piece_size == *prev_extra {
+                        have_extra.remove(prev_range.target_replicaset_name());
+                    } else {
+                        *prev_extra -= piece_size;
+                    }
+
+                    i_vacancy = ranges.grow_vacancy(
+                        i_vacancy,
+                        i_vacancy - 1,
+                        piece_size,
+                        &mut dmls,
+                        &mut affected_replicasets,
+                    )?;
+
+                    continue;
+                }
+            }
+
+            if i_vacancy < ranges.len() - 1 {
+                let next_range = &ranges[i_vacancy + 1];
+                if let Some(next_extra) = have_extra.get_mut(next_range.target_replicaset_name()) {
+                    let range_size = next_range.count();
+                    let piece_size = range_size.min(*next_extra);
+
+                    if piece_size == *next_extra {
+                        have_extra.remove(next_range.target_replicaset_name());
+                    } else {
+                        *next_extra -= piece_size;
+                    }
+
+                    i_vacancy = ranges.grow_vacancy(
+                        i_vacancy,
+                        i_vacancy + 1,
+                        piece_size,
+                        &mut dmls,
+                        &mut affected_replicasets,
+                    )?;
+
+                    continue;
+                }
+            }
+
+            // Adjacent ranges don't have extra buckets, can't grow vacant hole any further
+            break;
+        }
+    }
+
+    //
+    // Second phase: give out vacant buckets to those who `need_more`
+    //
+
+    // First try filling the larger vacant holes
+    need_more.sort_by_key(|(_, count)| *count);
+
+    // Small brain algo
+    while let Some((name, mut needed_count)) = need_more.pop() {
+        // First pass: look for adjacent ranges to extend
+        let mut i = 0;
+        while i < ranges.len() && needed_count > 0 {
+            let vacant_range = &ranges[i];
+            if !vacant_range.is_vacant() {
+                // Not vacant
+                i += 1;
+                continue;
+            }
+
+            // Adjacent range with same owner, extend it
+            let piece_size = vacant_range.count().min(needed_count);
+
+            let prev_matched = i > 0 && ranges[i - 1].target_replicaset_name() == name;
+            let next_matched =
+                i < ranges.len() - 1 && ranges[i + 1].target_replicaset_name() == name;
+            if !prev_matched && !next_matched {
+                i += 1;
+                continue;
+            }
+
+            let i_match = if prev_matched { i - 1 } else { i + 1 };
+            i = ranges.extend_into_vacancy(
+                i,
+                i_match,
+                piece_size,
+                &mut dmls,
+                &mut affected_replicasets,
+            )?;
+
+            needed_count -= piece_size;
+        }
+
+        // Second pass: take any vacant range you see
+        let mut i = 0;
+        while i < ranges.len() && needed_count > 0 {
+            let vacant_range = &ranges[i];
+            if !vacant_range.is_vacant() {
+                // Not vacant
+                i += 1;
+                continue;
+            }
+
+            let piece_size = vacant_range.count().min(needed_count);
+            i = ranges.occupy_vacancy(
+                i,
+                name.clone(),
+                piece_size,
+                &mut dmls,
+                &mut affected_replicasets,
+            )?;
+
+            needed_count -= piece_size;
+        }
+
+        debug_assert_eq!(needed_count, 0);
+    }
+
+    // Bump bucket distribution versions
+    for replicaset_name in &affected_replicasets {
+        let version = topology_ref
+            .replicaset_by_name(replicaset_name)?
+            .target_bucket_distribution_version;
+
+        dmls.push(Dml::update(
+            storage::Replicasets::TABLE_ID,
+            &[replicaset_name],
+            update_ops().into_assign(
+                column_name!(Replicaset, target_bucket_distribution_version),
+                version + 1,
+            )?,
+            ADMIN_ID,
+        )?);
+    }
+
+    ranges.validate_finished_state(start, end)?;
+
+    // dmls.sort_by_key(|c| c.start());
+
+    Ok(dmls)
+}
+
+fn get_bucket_rebalancing_requests(
+    topology_ref: &TopologyCacheRef,
+) -> Result<Option<Vec<InstanceName>>> {
+    let mut targets = vec![];
+
+    for replicaset in topology_ref.all_replicasets() {
+        if replicaset.current_bucket_distribution_version
+            == replicaset.target_bucket_distribution_version
+        {
+            continue;
+        }
+
+        // TODO only send RPC to replicasets who need to *send* buckets, not
+        // ones whoc need to *receive* them
+
+        debug_assert_eq!(
+            replicaset.current_master_name, replicaset.target_master_name,
+            "handled with higher priority"
+        );
+        targets.push(replicaset.current_master_name.clone())
+    }
+
+    if !targets.is_empty() {
+        return Ok(Some(targets));
+    }
+
+    Ok(None)
 }
 
 #[inline(always)]

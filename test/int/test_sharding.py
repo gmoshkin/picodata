@@ -2,11 +2,14 @@ import funcy  # type: ignore
 import time
 import pytest
 
+from framework.log import log
+from framework.thread import spawn_thread
 from conftest import (
     Cluster,
     Instance,
     Retriable,
     log_crawler,
+    ProcessDead,
 )
 
 
@@ -70,14 +73,36 @@ def test_bucket_discovery_respects_replication_factor(cluster: Cluster):
 
 
 def test_automatic_bucket_rebalancing(cluster: Cluster):
-    i1 = cluster.add_instance(replicaset_name="r1")
+    def worker(cluster: Cluster):
+        import yaml
+        while True:
+            for i in cluster.instances:
+                try:
+                    info = i.call(".proc_runtime_info")
+                    log.info(f"{i}: {yaml.dump(info)}")
+                except ProcessDead as e:
+                    raise e from e
+                except Exception:
+                    pass
+            time.sleep(.1)
+
+    # thread = spawn_thread(worker, (cluster,))
+    # thread.wait_finished(0)
+
+    i1 = cluster.add_instance(replicaset_name="r1", timeout=360)
     cluster.wait_until_instance_has_this_many_active_buckets(i1, 3000)
 
-    i2 = cluster.add_instance(replicaset_name="r2")
+    # thread.wait_finished(0)
+
+    i2 = cluster.add_instance(replicaset_name="r2", timeout=360)
     cluster.wait_until_instance_has_this_many_active_buckets(i2, 1500)
 
-    i3 = cluster.add_instance(replicaset_name="r3")
+    # thread.wait_finished(0)
+
+    i3 = cluster.add_instance(replicaset_name="r3", timeout=360)
     cluster.wait_until_instance_has_this_many_active_buckets(i3, 1000)
+
+    # thread.wait_finished(0)
 
     # Set one of the replicaset's weight to 0, to trigger rebalancing from it.
     i1.sql(
@@ -87,6 +112,8 @@ def test_automatic_bucket_rebalancing(cluster: Cluster):
             WHERE "name" = 'r1'
         """
     )
+
+    # thread.wait_finished(0)
 
     # Note: currently we must bump the target vshard config version explicitly
     # to trigger the actual reconfiguration. This should be done automatically
@@ -100,8 +127,12 @@ def test_automatic_bucket_rebalancing(cluster: Cluster):
         """
     )
 
+    # thread.wait_finished(0)
+
     # This instnace now has no buckets
     cluster.wait_until_instance_has_this_many_active_buckets(i1, 0)
+
+    # thread.wait_finished(0)
 
     # Set another replicaset's weight to 0.5, to showcase weights are respected.
     i1.sql(
@@ -112,6 +143,8 @@ def test_automatic_bucket_rebalancing(cluster: Cluster):
         """
     )
 
+    # thread.wait_finished(0)
+
     # FIXME: https://git.picodata.io/picodata/picodata/picodata/-/issues/787
     i1.sql(
         """
@@ -121,17 +154,41 @@ def test_automatic_bucket_rebalancing(cluster: Cluster):
         """
     )
 
+    # thread.wait_finished(0)
+
     # Now i3 has twice as many buckets, because r3.weight == r2.weight * 2
     cluster.wait_until_instance_has_this_many_active_buckets(i2, 1000)
+    # thread.wait_finished(0)
+
     cluster.wait_until_instance_has_this_many_active_buckets(i3, 2000)
+
+    # thread.wait_finished(0)
 
 
 def test_bucket_rebalancing_respects_replication_factor(cluster: Cluster):
+    def worker(cluster: Cluster):
+        import yaml
+        for i in cluster.instances:
+            try:
+                info = i.call(".proc_runtime_info")
+                log.info(f"{i}: {yaml.dump(info)}")
+            except ProcessDead as e:
+                raise e from e
+            except Exception:
+                pass
+        time.sleep(.1)
+
+    thread = spawn_thread(worker, (cluster,))
+
     i1, *_ = cluster.deploy(instance_count=4, init_replication_factor=2)
 
     # wait for buckets to be rebalanced between 2 replicasets 1500 each
     for i in cluster.instances:
         cluster.wait_until_instance_has_this_many_active_buckets(i, 1500)
+
+    thread.wait_finished(0)
+    rows = i1.sql("SELECT * FROM _pico_bucket")
+    log.info(f"_pico_bucket: {rows}")
 
     # check vshard routes requests to both replicasets
     reached_instances = set()
@@ -145,8 +202,12 @@ def test_bucket_rebalancing_respects_replication_factor(cluster: Cluster):
         reached_instances.add(info["name"])
     assert len(reached_instances) == 2
 
+    thread.wait_finished(0)
+
     # add an instance to a new replicaset
     i5 = cluster.add_instance(wait_online=True)
+
+    thread.wait_finished(0)
 
     # buckets do not start rebalancing until new replicaset is full
     cluster.wait_until_instance_has_this_many_active_buckets(i5, 0)
@@ -154,12 +215,28 @@ def test_bucket_rebalancing_respects_replication_factor(cluster: Cluster):
         if i.name != i5.name:
             cluster.wait_until_instance_has_this_many_active_buckets(i, 1500)
 
+    thread.wait_finished(0)
+
+    rows = i1.sql("SELECT * FROM _pico_bucket")
+    log.info(f"_pico_bucket: {rows}")
+
+    thread.wait_finished(0)
+
     # add another instance to new replicaset, it's now full
     cluster.add_instance(wait_online=True)
+
+    thread.wait_finished(0)
 
     # buckets now must be rebalanced between 3 replicasets 1000 each
     for i in cluster.instances:
         cluster.wait_until_instance_has_this_many_active_buckets(i, 1000)
+
+    thread.wait_finished(0)
+
+    rows = i1.sql("SELECT * FROM _pico_bucket")
+    log.info(f"_pico_bucket: {rows}")
+
+    thread.wait_finished(0)
 
     # check vshard routes requests to all 3 replicasets
     reached_instances = set()
@@ -171,6 +248,8 @@ def test_bucket_rebalancing_respects_replication_factor(cluster: Cluster):
                        """
         )
         reached_instances.add(info["name"])
+    thread.wait_finished(0)
+
     assert len(reached_instances) == 3
 
 

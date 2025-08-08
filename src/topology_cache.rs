@@ -1,8 +1,11 @@
 #![allow(unused_parens)]
+use crate::catalog::buckets::BucketRecord;
 use crate::instance::Instance;
 use crate::instance::State;
 use crate::replicaset::Replicaset;
 use crate::schema::ServiceRouteItem;
+use crate::sharding::BucketsInfo;
+use crate::sharding::TierBucketsInfo;
 use crate::storage::Catalog;
 use crate::storage::ToEntryIter;
 use crate::tier::Tier;
@@ -277,6 +280,21 @@ impl TopologyCache {
     ) {
         self.inner.borrow_mut().update_service_route(old, new)
     }
+
+    /// Updates the `_pico_bucket` record
+    ///
+    /// This function should only be called from [`NodeImpl::handle_dml_entry`].
+    #[inline(always)]
+    pub(crate) fn update_bucket_record(
+        &self,
+        old: Option<BucketRecord>,
+        new: Option<BucketRecord>,
+    ) {
+        self.inner
+            .borrow_mut()
+            .buckets
+            .handle_distribution_change(old, new);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -350,6 +368,9 @@ pub struct TopologyCacheMutable {
     /// do this...
     #[allow(clippy::type_complexity)]
     service_routes: HashMap<String, HashMap<String, HashMap<String, HashMap<String, bool>>>>,
+
+    /// Sharding buckets distribution info.
+    buckets: BucketsInfo,
 }
 
 impl TopologyCacheMutable {
@@ -364,6 +385,11 @@ impl TopologyCacheMutable {
         let mut replicaset_uuid_by_name = HashMap::default();
         let mut tiers_by_name = HashMap::default();
         let mut service_routes = HashMap::default();
+        let mut buckets = BucketsInfo::default();
+
+        //
+        // _pico_instance
+        //
 
         let instances = storage.instances.all_instances()?;
         for instance in instances {
@@ -377,6 +403,10 @@ impl TopologyCacheMutable {
             instances_by_name.insert(instance_name, instance);
         }
 
+        //
+        // _pico_replicaset
+        //
+
         let replicasets = storage.replicasets.iter()?;
         for replicaset in replicasets {
             let replicaset_uuid = replicaset.uuid.clone();
@@ -386,10 +416,16 @@ impl TopologyCacheMutable {
                 }
             }
 
+            buckets.handle_new_replicaset(&replicaset);
+
             let replicaset_name = replicaset.name.to_string();
             replicaset_uuid_by_name.insert(replicaset_name, replicaset_uuid.clone());
             replicasets_by_uuid.insert(replicaset_uuid, replicaset);
         }
+
+        //
+        // _pico_tier
+        //
 
         let tiers = storage.tiers.iter()?;
         for tier in tiers {
@@ -399,8 +435,13 @@ impl TopologyCacheMutable {
                 }
             }
 
+            buckets.set_total_bucket_count(&tier.name, tier.bucket_count);
             tiers_by_name.insert(tier.name.clone(), tier);
         }
+
+        //
+        // _pico_service_route
+        //
 
         let items = storage.service_route_table.iter()?;
         for item in items {
@@ -414,6 +455,15 @@ impl TopologyCacheMutable {
                 .insert(item.instance_name.into(), item.poison);
         }
 
+        //
+        // _pico_bucket
+        //
+
+        let items = storage.buckets.iter()?;
+        for item in items {
+            buckets.handle_distribution_change(None, Some(item));
+        }
+
         Ok(Self {
             my_raft_id,
             this_instance: once_cell_from_option(this_instance),
@@ -425,6 +475,7 @@ impl TopologyCacheMutable {
             replicaset_uuid_by_name,
             tiers_by_name,
             service_routes,
+            buckets,
         })
     }
 
@@ -552,6 +603,20 @@ impl TopologyCacheMutable {
         Ok(tier)
     }
 
+    #[inline(always)]
+    pub fn all_buckets_infos(&self) -> impl Iterator<Item = &TierBucketsInfo> {
+        self.buckets.iter()
+    }
+
+    #[inline(always)]
+    pub fn buckets_info(&self, tier_name: &str) -> Result<&TierBucketsInfo> {
+        let Some(info) = self.buckets.get(tier_name) else {
+            return Err(Error::NoSuchTier(tier_name.into()));
+        };
+
+        Ok(info)
+    }
+
     pub fn check_service_route(
         &self,
         plugin: &str,
@@ -670,6 +735,8 @@ impl TopologyCacheMutable {
                 let new_uuid = new.uuid.clone();
                 let new_name = new.name.to_string();
 
+                self.buckets.handle_new_replicaset(&new);
+
                 let old_cached_uuid = self
                     .replicaset_uuid_by_name
                     .insert(new_name, new_uuid.clone());
@@ -725,6 +792,9 @@ impl TopologyCacheMutable {
     fn update_tier(&mut self, old: Option<Tier>, new: Option<Tier>) {
         if let Some(new) = new {
             let new_name = new.name.clone();
+
+            self.buckets
+                .set_total_bucket_count(&new_name, new.bucket_count);
 
             if let Some(this_instance) = self.this_instance.get() {
                 if new_name == this_instance.tier {

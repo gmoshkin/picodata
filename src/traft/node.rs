@@ -8,6 +8,7 @@
 use crate::access_control::user_by_id;
 use crate::access_control::UserMetadata;
 use crate::catalog;
+use crate::catalog::buckets::Buckets;
 use crate::catalog::governor_queue::GovernorOpStatus;
 use crate::config::apply_parameter;
 use crate::config::PicodataConfig;
@@ -32,6 +33,7 @@ use crate::schema::RoutineKind;
 use crate::schema::SchemaObjectType;
 use crate::schema::{Distribution, IndexDef, IndexOption, TableDef};
 use crate::sentinel;
+use crate::sharding;
 use crate::static_ref;
 use crate::storage::cached_key_def;
 use crate::storage::schema::acl;
@@ -176,6 +178,7 @@ pub struct Node {
     pub(crate) main_loop: MainLoop,
     pub(crate) governor_loop: governor::Loop,
     pub(crate) sentinel_loop: sentinel::Loop,
+    pub(crate) rebalance_applier_loop: crate::sharding::RebalanceApplierLoop,
     #[allow(unused)]
     pub(crate) pool: Rc<ConnectionPool>,
     status: watch::Receiver<Status>,
@@ -283,11 +286,18 @@ impl Node {
             sentinel::Loop::start(pool.clone(), status.clone(), instance_reachability.clone())
         };
 
+        let rebalance_applier_loop = if for_tests {
+            sharding::RebalanceApplierLoop::for_tests()
+        } else {
+            sharding::RebalanceApplierLoop::start()
+        };
+
         let node = Node {
             raft_id,
             main_loop,
             governor_loop,
             sentinel_loop,
+            rebalance_applier_loop,
             pool,
             node_impl,
             topology_cache,
@@ -990,6 +1000,7 @@ impl NodeImpl {
             | storage::Instances::TABLE_ID
             | storage::Replicasets::TABLE_ID
             | storage::Tiers::TABLE_ID
+            | Buckets::TABLE_ID
             | storage::ServiceRouteTable::TABLE_ID) => {
                 let s = space_by_id(s).expect("system space must exist");
                 match &op {
@@ -1084,6 +1095,19 @@ impl NodeImpl {
                     table: storage::DbConfig::TABLE_ID,
                     new_tuple,
                 }));
+            }
+
+            Buckets::TABLE_ID => {
+                let old = old
+                    .as_ref()
+                    .map(|x| x.decode().expect("schema upgrade not supported yet"));
+                let new = new
+                    .as_ref()
+                    .map(|x| x.decode().expect("format was already verified"));
+
+                tlog!(Info, "update _pico_bucket: {old:?} -> {new:?}");
+
+                self.topology_cache.update_bucket_record(old, new);
             }
 
             _ => {}
