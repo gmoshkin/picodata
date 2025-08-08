@@ -14,7 +14,9 @@ fn bucket_ranges_stuff() {
 }
 
 fn bucket_ranges_test2() {
-    println!("### bucket_ranges_test2 -----------------------------------------------------------------------");
+    println!(
+        "### bucket_ranges_test2 -----------------------------------------------------------------------"
+    );
     let mut ranges = BucketRanges::default();
     ranges.insert(BucketRecord::new(1, 3000, "A"));
 
@@ -42,7 +44,12 @@ fn bucket_ranges_test2() {
     dbg!(&ranges);
 
     // 600 each
-    let have_extra = HashMap::from([("A".into(), 150), ("B".into(), 150), ("C".into(), 150), ("D".into(), 150)]);
+    let have_extra = HashMap::from([
+        ("A".into(), 150),
+        ("B".into(), 150),
+        ("C".into(), 150),
+        ("D".into(), 150),
+    ]);
     let need_more = vec![("E".into(), 600)];
     make_changes(&mut ranges, have_extra, need_more);
 
@@ -50,7 +57,12 @@ fn bucket_ranges_test2() {
 
     // 750 each
     let have_extra = HashMap::from([("B".into(), 600)]);
-    let need_more = vec![("A".into(), 150), ("C".into(), 150), ("D".into(), 150), ("E".into(), 150)];
+    let need_more = vec![
+        ("A".into(), 150),
+        ("C".into(), 150),
+        ("D".into(), 150),
+        ("E".into(), 150),
+    ];
     make_changes(&mut ranges, have_extra, need_more);
 
     dbg!(&ranges);
@@ -74,12 +86,18 @@ fn bucket_ranges_test2() {
     let need_more = vec![("F".into(), 1000)];
     make_changes(&mut ranges, have_extra, need_more);
 
-    dbg!(&ranges);
+    // weird corner case
+    let have_extra = HashMap::from([("F".into(), 100)]);
+    let need_more = vec![("G".into(), 30), ("H".into(), 70)];
+    make_changes(&mut ranges, have_extra, need_more);
 
+    dbg!(&ranges);
 }
 
 fn bucket_ranges_test1() {
-    println!("### bucket_ranges_test1 -----------------------------------------------------------------------");
+    println!(
+        "### bucket_ranges_test1 -----------------------------------------------------------------------"
+    );
     let mut ranges = BucketRanges::default();
     ranges.insert(BucketRecord::new(1, 100, "foo"));
     ranges.insert(BucketRecord::new(201, 300, "baz"));
@@ -118,22 +136,22 @@ fn bucket_ranges_test1() {
     assert_eq!(res, None);
 }
 
-enum ActionKind {
-    Add,
-    Remove,
-}
-
-fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>, mut need_more: Vec<(String, u64)>) {
+fn make_changes(
+    ranges: &mut BucketRanges,
+    mut have_extra: HashMap<String, u64>,
+    mut need_more: Vec<(String, u64)>,
+) {
     debug_assert!(!ranges.inner.is_empty(), "precondition");
 
-    println!("   make_changes");
+    println!("   \x1b[34mmake_changes to {ranges:?}\x1b[0m");
+    println!("       these have extra: {have_extra:?}");
+    println!("       these need more: {need_more:?}");
 
-    // Better (?) algo idea:
-    // # making vacancies:
-    //  1. find smallest range among owners with extra buckets -> make vacancy from it
-    //  2. try to make the vacancy whole as big as possible, i.e. check if adjacent ranges have extra
-    //  3. repeat 1. & 2. until no more extra buckets
+    let mut changes = vec![];
 
+    //
+    // First phase: make ranges of vacant buckets from those who `have_extra`
+    //
     while !have_extra.is_empty() {
         // Find the smallest range among ones whose owners have extra buckets
         let mut smallest_range_with_extra = 0;
@@ -144,7 +162,9 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
                 continue;
             };
 
-            if curr_name.is_none()|| range.count() < ranges.inner[smallest_range_with_extra].count() {
+            if curr_name.is_none()
+                || range.count() < ranges.inner[smallest_range_with_extra].count()
+            {
                 smallest_range_with_extra = i;
                 curr_extra = *extra;
                 curr_name = Some(range.name.clone());
@@ -153,42 +173,20 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
 
         let curr_name = curr_name.expect("precondition");
 
-        // Make a vacany out of it
+        // Make a vacancy out of it
         let mut i_vacancy = smallest_range_with_extra;
         let range_size = ranges.inner[i_vacancy].count();
         let piece_size = range_size.min(curr_extra);
 
-        if piece_size == range_size {
-            // The whole range is now vacant
-            ranges.inner[i_vacancy].name = "".into();
-        } else {
-            // Split the range
-            let mut vacant_range = ranges.inner[i_vacancy].clone();
-            vacant_range.name = "".into();
-
-            let prev_has_extra = i_vacancy > 0 && have_extra.contains_key(&ranges.inner[i_vacancy - 1].name);
-            if prev_has_extra {
-                // This range is now vacant
-                vacant_range.bucket_id_end -= range_size - piece_size;
-                ranges.inner.insert(i_vacancy, vacant_range);
-                // The non vacant range is shifted
-                ranges.inner[i_vacancy + 1].bucket_id_start += piece_size;
-            } else {
-                // Insert the vacant range after this one
-                i_vacancy += 1;
-                vacant_range.bucket_id_start += range_size - piece_size;
-                ranges.inner.insert(i_vacancy, vacant_range);
-                ranges.inner[i_vacancy - 1].bucket_id_end -= piece_size;
-            }
-        }
+        let prev_has_extra =
+            i_vacancy > 0 && have_extra.contains_key(&ranges.inner[i_vacancy - 1].name);
+        i_vacancy = ranges.make_vacancy(i_vacancy, piece_size, prev_has_extra, &mut changes);
 
         if piece_size == curr_extra {
             have_extra.remove(&curr_name);
         } else {
             *have_extra.get_mut(&curr_name).expect("it came from there") -= piece_size;
         }
-
-        println!("       starting vacancy hole: {:?}", &ranges.inner[i_vacancy]);
 
         // Increase the vacant range as much as possible
         let mut fail_safe = 10000;
@@ -207,16 +205,8 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
                         *prev_extra -= piece_size;
                     }
 
-                    ranges.inner[i_vacancy].bucket_id_start -= piece_size;
-                    if piece_size == range_size {
-                        ranges.inner.remove(i_vacancy - 1);
-                        // Previous range removed so index shifted
-                        i_vacancy -= 1;
-                    } else {
-                        ranges.inner[i_vacancy - 1].bucket_id_end -= piece_size;
-                    }
-
-                    println!("       extended left: {:?}", &ranges.inner[i_vacancy]);
+                    i_vacancy =
+                        ranges.grow_vacancy(i_vacancy, i_vacancy - 1, piece_size, &mut changes);
 
                     continue;
                 }
@@ -234,14 +224,8 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
                         *next_extra -= piece_size;
                     }
 
-                    ranges.inner[i_vacancy].bucket_id_end += piece_size;
-                    if piece_size == range_size {
-                        ranges.inner.remove(i_vacancy + 1);
-                    } else {
-                        ranges.inner[i_vacancy + 1].bucket_id_start += piece_size;
-                    }
-
-                    println!("       extended right: {:?}", &ranges.inner[i_vacancy]);
+                    i_vacancy =
+                        ranges.grow_vacancy(i_vacancy, i_vacancy + 1, piece_size, &mut changes);
 
                     continue;
                 }
@@ -252,96 +236,17 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
         }
     }
 
-    // while i < ranges.inner.len() {
-    //     let range = &ranges.inner[i];
-    //     let Some(extra_count) = have_extra.get_mut(&range.name) else {
-    //         i += 1;
-    //         continue;
-    //     };
-
-    //     let prev_range_is_vacant = i > 0 && ranges.inner[i - 1].name == "";
-    //     let next_range_is_vacant = i < ranges.inner.len() - 1 && ranges.inner[i + 1].name == "";
-
-    //     let range_size = range.count();
-    //     let piece_size = range_size.min(*extra_count);
-
-    //     if !prev_range_is_vacant && !next_range_is_vacant {
-    //         if piece_size == range_size {
-    //             // Make this range vacant
-    //             ranges.inner[i].name = "".into();
-    //             i += 1;
-    //         } else {
-    //             // Add a new vacant range after this one
-    //             let mut vacant_range = range.clone();
-    //             vacant_range.bucket_id_start += piece_size;
-    //             vacant_range.name = "".into();
-
-    //             ranges.inner[i].bucket_id_end -= piece_size;
-    //             ranges.inner.insert(i + 1, vacant_range);
-    //             // Skip the newly inserted vacant range
-    //             i += 2;
-    //         }
-    //     }
-
-    //     if prev_range_is_vacant {
-
-    //     }
-
-    //     if piece_size == range_size {
-    //         if prev_range_is_vacant {
-    //             // Extend the previous range
-    //             ranges.inner[i - 1].bucket_id_end += piece_size;
-    //             ranges.inner.remove(i);
-    //             // Don't advance `i` because the items shifted
-    //         } else if next_range_is_vacant {
-    //             // Extend the next range
-    //             ranges.inner[i + 1].bucket_id_start -= piece_size;
-    //             ranges.inner.remove(i);
-    //             // Don't advance `i` because the items shifted
-    //         } else {
-    //             // Make this range vacant
-    //             ranges.inner[i].name = "".into();
-    //             i += 1;
-    //         }
-    //     } else {
-    //         if prev_range_is_vacant {
-    //             // Extend the previous range
-    //             ranges.inner[i - 1].bucket_id_end += piece_size;
-    //             ranges.inner[i].bucket_id_start += piece_size;
-    //             i += 1;
-    //         } else if next_range_is_vacant {
-    //             // Extend the next range
-    //             ranges.inner[i + 1].bucket_id_end -= piece_size;
-    //             ranges.inner[i].bucket_id_start += piece_size;
-    //             i += 1;
-    //         } else {
-    //             // Add a new vacant range after this one
-    //             let mut vacant_range = range.clone();
-    //             vacant_range.bucket_id_start += piece_size;
-    //             vacant_range.name = "".into();
-
-    //             ranges.inner[i].bucket_id_end -= piece_size;
-    //             ranges.inner.insert(i + 1, vacant_range);
-    //             // Skip the newly inserted vacant range
-    //             i += 2;
-    //         }
-    //     }
-
-    //     if piece_size == *extra_count {
-    //         have_extra.remove(&range.name);
-    //     } else {
-    //         *extra_count -= piece_size;
-    //     }
-    // }
-
     let debug_vacancies: Vec<_> = ranges.inner.iter().filter(|r| r.name == "").collect();
     println!("       vacancies: {debug_vacancies:?}");
 
-    // Small brain algo
+    //
+    // Second phase: give out vacant buckets to those who `need_more`
+    //
 
-    // First try filling the larger vacancies
+    // First try filling the larger vacanct holes
     debug_assert!(need_more.is_sorted_by_key(|(_, count)| *count));
 
+    // Small brain algo
     while let Some((name, mut needed_count)) = need_more.pop() {
         // First pass: look for adjacent ranges to extend
         let mut i = 0;
@@ -354,8 +259,7 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
             }
 
             // Adjacent range with same owner, extend it
-            let vacant_range_size = vacant_range.count();
-            let piece_size = vacant_range_size.min(needed_count);
+            let piece_size = vacant_range.count().min(needed_count);
 
             let prev_matched = i > 0 && ranges.inner[i - 1].name == name;
             let next_matched = i < ranges.inner.len() - 1 && ranges.inner[i + 1].name == name;
@@ -364,25 +268,8 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
                 continue;
             }
 
-            // Extend the matched range
-            if prev_matched {
-                ranges.inner[i - 1].bucket_id_end += piece_size;
-            } else {
-                ranges.inner[i + 1].bucket_id_start -= piece_size;
-            }
-
-            // Shorten the vacant range
-            if piece_size == vacant_range_size {
-                // Remove this vacant range completely
-                ranges.inner.remove(i);
-                // Don't advance `i` because the items shifted
-            } else if prev_matched {
-                ranges.inner[i].bucket_id_start += piece_size;
-                i += 1;
-            } else {
-                ranges.inner[i].bucket_id_end -= piece_size;
-                i += 1;
-            }
+            let i_match = if prev_matched { i - 1 } else { i + 1 };
+            i = ranges.extend_into_vacancy(i, i_match, piece_size, &mut changes);
 
             needed_count -= piece_size;
         }
@@ -397,24 +284,8 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
                 continue;
             }
 
-            let vacant_range_size = vacant_range.count();
-            let piece_size = vacant_range_size.min(needed_count);
-            if piece_size == vacant_range_size {
-                // The whole vacant range now has a new owner
-                ranges.inner[i].name = name.clone();
-                i += 1;
-            } else {
-                let mut vacant_range = ranges.inner[i].clone();
-                vacant_range.bucket_id_start += piece_size;
-
-                // This range is no longer vacant
-                ranges.inner[i].name = name.clone();
-                ranges.inner[i].bucket_id_end -= vacant_range_size - piece_size;
-
-                // Insert a new smaller vacant range after this one
-                ranges.inner.insert(i + 1, vacant_range);
-                i += 1;
-            }
+            let piece_size = vacant_range.count().min(needed_count);
+            i = ranges.occupy_vacancy(i, name.clone(), piece_size, &mut changes);
 
             needed_count -= piece_size;
         }
@@ -423,6 +294,9 @@ fn make_changes(ranges: &mut BucketRanges, mut have_extra: HashMap<String, u64>,
     }
 
     ranges.verify(1, 3000);
+
+    changes.sort_by_key(|c| c.start());
+    println!("   changes: {changes:?}");
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -465,7 +339,11 @@ impl BucketRecord {
 
 impl std::fmt::Debug for BucketRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "({}: {}..{})", self.name, self.bucket_id_start, self.bucket_id_end)?;
+        write!(
+            f,
+            "({}: {}..{})",
+            self.name, self.bucket_id_start, self.bucket_id_end
+        )?;
         Ok(())
     }
 }
@@ -477,6 +355,166 @@ pub struct BucketRanges {
 }
 
 impl BucketRanges {
+    pub fn make_vacancy(
+        &mut self,
+        donor_index: usize,
+        size: u64,
+        left: bool,
+        changes: &mut Vec<Change>,
+    ) -> usize {
+        let vacancy_index;
+
+        let donor_range = &mut self.inner[donor_index];
+        let range_size = donor_range.count();
+        if range_size == size {
+            // The whole range is now vacant
+            donor_range.name = "".into();
+            vacancy_index = donor_index;
+            changes.push(Change::delete(donor_range.bucket_id_start));
+        } else {
+            // Split the range
+            let mut vacant_range = donor_range.clone();
+            vacant_range.name = "".into();
+
+            if left {
+                changes.push(Change::delete(donor_range.bucket_id_start));
+                // The non vacant range is shifted
+                donor_range.bucket_id_start += size;
+                // Can't use update to change primary key
+                changes.push(Change::insert(donor_range.clone()));
+
+                // This donor_range is now vacant
+                vacancy_index = donor_index;
+                vacant_range.bucket_id_end -= range_size - size;
+                self.inner.insert(vacancy_index, vacant_range);
+            } else {
+                donor_range.bucket_id_end -= size;
+                changes.push(Change::update(
+                    donor_range.bucket_id_start,
+                    donor_range.bucket_id_end,
+                    None,
+                ));
+
+                // Insert the vacant range after this one
+                vacancy_index = donor_index + 1;
+                vacant_range.bucket_id_start += range_size - size;
+                self.inner.insert(vacancy_index, vacant_range.clone());
+            }
+        }
+
+        vacancy_index
+    }
+
+    pub fn grow_vacancy(
+        &mut self,
+        vacancy_index: usize,
+        donor_index: usize,
+        size: u64,
+        changes: &mut Vec<Change>,
+    ) -> usize {
+        let donor_range = &mut self.inner[donor_index];
+        if size == donor_range.count() {
+            changes.push(Change::delete(donor_range.bucket_id_start));
+
+            self.inner.remove(donor_index);
+            // If previous range was removed the index shifted
+            return vacancy_index.min(donor_index);
+        }
+
+        if donor_index < vacancy_index {
+            donor_range.bucket_id_end -= size;
+            changes.push(Change::update(
+                donor_range.bucket_id_start,
+                donor_range.bucket_id_end,
+                None,
+            ));
+
+            self.inner[vacancy_index].bucket_id_start -= size;
+        } else {
+            // Can't use `update` to change primary key
+            changes.push(Change::delete(donor_range.bucket_id_start));
+            donor_range.bucket_id_start += size;
+            changes.push(Change::insert(donor_range.clone()));
+
+            self.inner[vacancy_index].bucket_id_end += size;
+        }
+
+        vacancy_index
+    }
+
+    pub fn extend_into_vacancy(
+        &mut self,
+        vacancy_index: usize,
+        occupant_index: usize,
+        size: u64,
+        changes: &mut Vec<Change>,
+    ) -> usize {
+        let mut next_index;
+
+        let occupant_range = &mut self.inner[occupant_index];
+        // Extend the matched range
+        if occupant_index < vacancy_index {
+            occupant_range.bucket_id_end += size;
+            changes.push(Change::update(
+                occupant_range.bucket_id_start,
+                occupant_range.bucket_id_end,
+                None,
+            ));
+        } else {
+            // Can't use `update` to change primary key
+            changes.push(Change::delete(occupant_range.bucket_id_start));
+            occupant_range.bucket_id_start -= size;
+            changes.push(Change::insert(occupant_range.clone()));
+        }
+
+        let vacant_range = &mut self.inner[vacancy_index];
+        next_index = vacancy_index + 1;
+
+        // Shorten the vacant range
+        if size == vacant_range.count() {
+            // Remove this vacant range completely
+            self.inner.remove(vacancy_index);
+            // Continue search from here, because items shifted
+            next_index = vacancy_index;
+        } else if occupant_index < vacancy_index {
+            vacant_range.bucket_id_start += size;
+        } else {
+            vacant_range.bucket_id_end -= size;
+        }
+
+        next_index
+    }
+
+    pub fn occupy_vacancy(
+        &mut self,
+        vacancy_index: usize,
+        new_occupant: String,
+        size: u64,
+        changes: &mut Vec<Change>,
+    ) -> usize {
+        let next_index = vacancy_index + 1;
+
+        let range = &mut self.inner[vacancy_index];
+        if size == range.count() {
+            // The whole vacant range now has a new owner
+            range.name = new_occupant;
+            changes.push(Change::insert(range.clone()));
+        } else {
+            let mut new_vacant_range = range.clone();
+            new_vacant_range.bucket_id_start += size;
+
+            // This `range` is no longer vacant
+            range.name = new_occupant.clone();
+            range.bucket_id_end -= range.count() - size;
+            changes.push(Change::insert(range.clone()));
+
+            // Insert a new smaller vacant range after this one
+            self.inner.insert(next_index, new_vacant_range);
+        }
+
+        next_index
+    }
+
     /// Inserts the new range. Returns `Some(old)` if there was already a range
     /// with the smae `bucket_id_start` value. Otherwise returns `None`.
     pub fn insert(&mut self, new_range: BucketRecord) -> Option<BucketRecord> {
@@ -556,13 +594,19 @@ impl BucketRanges {
         let mut curr_start = start;
 
         for (range, i) in self.inner.iter().zip(0..) {
-            assert_eq!(range.bucket_id_start, curr_start, "{i}: {range:?}");
-            assert!(range.bucket_id_start <= range.bucket_id_end, "{i}: {range:?}");
+            assert_eq!(
+                range.bucket_id_start, curr_start,
+                "{i}: {range:?} ({self:?})"
+            );
+            assert!(
+                range.bucket_id_start <= range.bucket_id_end,
+                "{i}: {range:?} ({self:?})"
+            );
+            assert!(range.name != "", "{i}: {range:?} ({self:?})");
             curr_start = range.bucket_id_end + 1;
         }
 
-
-        assert_eq!(curr_start, end + 1);
+        assert_eq!(curr_start, end + 1, "({self:?})");
     }
 }
 
@@ -573,3 +617,83 @@ impl std::fmt::Debug for BucketRanges {
     }
 }
 
+pub enum Change {
+    Delete {
+        bucket_id_start: u64,
+    },
+    Update {
+        bucket_id_start: u64,
+        bucket_id_end: Option<u64>,
+        name: Option<String>,
+    },
+    Insert {
+        range: BucketRecord,
+    },
+}
+
+impl Change {
+    fn delete(bucket_id_start: u64) -> Self {
+        Self::Delete { bucket_id_start }
+    }
+
+    fn update(
+        bucket_id_start: u64,
+        bucket_id_end: impl Into<Option<u64>>,
+        name: impl Into<Option<String>>,
+    ) -> Self {
+        Self::Update {
+            bucket_id_start,
+            bucket_id_end: bucket_id_end.into(),
+            name: name.into(),
+        }
+    }
+
+    fn insert(range: BucketRecord) -> Self {
+        Self::Insert { range }
+    }
+
+    fn start(&self) -> u64 {
+        match self {
+            Self::Delete { bucket_id_start } => *bucket_id_start,
+            Self::Update {
+                bucket_id_start, ..
+            } => *bucket_id_start,
+            Self::Insert { range } => range.bucket_id_start,
+        }
+    }
+}
+
+impl std::fmt::Debug for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Delete { bucket_id_start } => {
+                write!(f, "\x1b[31m")?;
+                write!(f, "delete({bucket_id_start})")?;
+                write!(f, "\x1b[0m")?;
+            }
+            Self::Update {
+                bucket_id_start,
+                bucket_id_end,
+                name,
+            } => {
+                write!(f, "\x1b[33m")?;
+                write!(f, "update({bucket_id_start}")?;
+                if let Some(bucket_id_end) = bucket_id_end {
+                    write!(f, ", {bucket_id_end}")?;
+                }
+                if let Some(name) = name {
+                    write!(f, ", {name}")?;
+                }
+                write!(f, ")")?;
+                write!(f, "\x1b[0m")?;
+            }
+            Self::Insert { range } => {
+                write!(f, "\x1b[32m")?;
+                write!(f, "insert({range:?})")?;
+                write!(f, "\x1b[0m")?;
+            }
+        }
+
+        Ok(())
+    }
+}

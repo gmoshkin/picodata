@@ -4521,6 +4521,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "temp"
+version = "0.0.0"
+dependencies = [
+ "smallvec",
+ "smol_str",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
