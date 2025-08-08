@@ -280,11 +280,7 @@ impl Node {
         let sentinel_loop = if for_tests {
             sentinel::Loop::for_tests()
         } else {
-            sentinel::Loop::start(
-                pool.clone(),
-                status.clone(),
-                instance_reachability.clone(),
-            )
+            sentinel::Loop::start(pool.clone(), status.clone(), instance_reachability.clone())
         };
 
         let node = Node {

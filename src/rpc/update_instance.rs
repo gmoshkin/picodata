@@ -70,7 +70,11 @@ crate::define_rpc_request! {
 
 impl Request {
     #[inline]
-    pub fn new(instance_name: InstanceName, cluster_name: impl Into<String>, cluster_uuid: impl Into<String>) -> Self {
+    pub fn new(
+        instance_name: InstanceName,
+        cluster_name: impl Into<String>,
+        cluster_uuid: impl Into<String>,
+    ) -> Self {
         Self {
             instance_name,
             cluster_name: cluster_name.into(),

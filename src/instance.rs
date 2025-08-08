@@ -5,7 +5,6 @@ use crate::info::PICODATA_VERSION;
 use crate::traft::RaftId;
 use crate::util::Transition;
 use ::serde::{Deserialize, Serialize};
-use ::tarantool::tlua;
 use ::tarantool::tuple::Encode;
 
 pub mod state;
@@ -17,7 +16,7 @@ crate::define_string_newtype! {
     ///
     /// This is a new-type style wrapper around String,
     /// to distinguish it from other strings.
-    pub struct InstanceName(pub String);
+    pub struct InstanceName(pub SmolStr);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
