@@ -10,6 +10,7 @@ use serde::Serialize;
 use smol_str::SmolStr;
 use tarantool::index::FieldType as IndexFieldType;
 use tarantool::index::Index;
+use tarantool::index::IndexId;
 use tarantool::index::IndexIterator;
 use tarantool::index::IndexType;
 use tarantool::index::IteratorType;
@@ -21,10 +22,15 @@ use tarantool::space::SpaceId;
 use tarantool::space::SpaceType;
 use tarantool::tuple::Encode;
 
+/// The first bucket_id
 pub const BUCKET_ID_MIN: u64 = 1;
+/// Column name in which sharded tables store the bucket_id by default.
+pub const DEFAULT_BUCKET_ID_COLUMN_NAME: &'static str = "bucket_id";
+/// Index by bucket id is always at index 1
+pub const SHARDED_TABLE_BUCKET_ID_INDEX: IndexId = 1;
 
 ////////////////////////////////////////////////////////////////////////////////
-// Buckets
+// BucketRecord
 ////////////////////////////////////////////////////////////////////////////////
 
 // TODO: docs
@@ -35,8 +41,7 @@ pub struct BucketRecord {
     pub bucket_id_start: u64,
     /// Id of last bucket in the range.
     pub bucket_id_end: u64,
-    // TODO: this should be an enum
-    pub state: SmolStr,
+    pub state: BucketState,
 
     pub current_replicaset_name: SmolStr,
     /// `None` is equivalen to `target_replicaset_name == current_replicaset_name`.
@@ -67,23 +72,18 @@ impl BucketRecord {
     /// Mark this range as being vacant, i.e. not belonging to any replicaset.
     #[inline(always)]
     pub fn make_vacant(&mut self) {
-        self.state = SmolStr::new_static("vacant");
+        self.state = BucketState::Vacant;
     }
 
     /// Check if this range is vacant, i.e. doesn't belong to any replicaset.
     #[inline(always)]
     pub fn is_vacant(&self) -> bool {
-        self.state == "vacant"
-    }
-
-    #[inline(always)]
-    pub fn make_non_vacant(&mut self) {
-        self.state = SmolStr::new_static("copying");
+        self.state == BucketState::Vacant
     }
 
     #[inline(always)]
     pub fn is_copying(&self) -> bool {
-        self.state == "copying"
+        self.state == BucketState::Copying
     }
 }
 
@@ -109,7 +109,7 @@ impl BucketRecord {
             tier_name: SmolStr::new(&tier.name),
             bucket_id_start: BUCKET_ID_MIN,
             bucket_id_end: tier.bucket_count,
-            state: SmolStr::new("active"),
+            state: BucketState::Active,
             current_replicaset_name: SmolStr::new(replicaset_name),
             target_replicaset_name: None,
         }
@@ -125,7 +125,7 @@ impl std::fmt::Display for BucketRecord {
         } else {
             write!(f, "{}..{}, ", self.bucket_id_start, self.bucket_id_end)?;
         }
-        write!(f, "{}, ", self.state)?;
+        write!(f, "{}, ", self.state.as_str())?;
         if let Some(target_replicaset_name) = &self.target_replicaset_name {
             write!(
                 f,
@@ -146,6 +146,83 @@ impl std::fmt::Debug for BucketRecord {
     #[inline(always)]
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{self}")
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// BucketState
+////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub enum BucketState {
+    Active,
+    Copying,
+    Copied,
+    AbortingCopy,
+    #[default]
+    Vacant,
+    Unknown(SmolStr),
+}
+
+impl BucketState {
+    pub fn as_str(&self) -> &str {
+        match self {
+            BucketState::Active => "active",
+            BucketState::Copying => "copying",
+            BucketState::Copied => "copied",
+            BucketState::AbortingCopy => "aborting-copy",
+            BucketState::Vacant => "vacant",
+            BucketState::Unknown(s) => &s,
+        }
+    }
+}
+
+impl From<BucketState> for SmolStr {
+    fn from(state: BucketState) -> Self {
+        match state {
+            BucketState::Active => SmolStr::new_static("active"),
+            BucketState::Copying => SmolStr::new_static("copying"),
+            BucketState::Copied => SmolStr::new_static("copied"),
+            BucketState::AbortingCopy => SmolStr::new_static("aborting-copy"),
+            BucketState::Vacant => SmolStr::new_static("vacant"),
+            BucketState::Unknown(s) => s,
+        }
+    }
+}
+
+impl std::str::FromStr for BucketState {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let res = match s {
+            "active" => Self::Active,
+            "copying" => Self::Copying,
+            "copied" => Self::Copied,
+            "aborting-copy" => Self::AbortingCopy,
+            "vacant" => Self::Vacant,
+            unknown => Self::Unknown(unknown.into()),
+        };
+        Ok(res)
+    }
+}
+
+impl serde::Serialize for BucketState {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BucketState {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(tarantool::define_str_enum::FromStrVisitor::<Self>::default())
     }
 }
 
@@ -218,4 +295,23 @@ impl ToEntryIter<MP_SERDE> for Buckets {
     fn index_iter(&self) -> tarantool::Result<IndexIterator> {
         self.space.select(IteratorType::All, &())
     }
+}
+
+/// Returns the index of last primary key part + 1.
+pub fn index_of_bucket_id_column(
+    primary_index_def: &IndexDef,
+    format: &[tarantool::space::Field],
+) -> u32 {
+    let mut last_pk_part_index = 0;
+    for part in &primary_index_def.parts {
+        let name = &part.field;
+        let field_index = format.iter().zip(0..).find(|(f, _)| f.name == *name);
+        let Some((_, index)) = field_index else {
+            crate::warn_or_panic!("invalid primary key part: field '{name}' not found");
+            continue;
+        };
+        last_pk_part_index = last_pk_part_index.max(index);
+    }
+
+    (last_pk_part_index + 1) as _
 }

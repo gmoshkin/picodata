@@ -982,6 +982,164 @@ impl From<UpdateOps> for Vec<TupleBuffer> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// SortedVec
+////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct SortedVec<T> {
+    inner: Vec<T>,
+}
+
+impl<T> SortedVec<T> {
+    #[inline]
+    pub fn new() -> Self {
+        Self { inner: vec![] }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<T> {
+        self.inner.iter()
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<T> {
+        self.inner
+    }
+
+    #[inline]
+    pub fn as_vec(&self) -> &Vec<T> {
+        &self.inner
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&T> {
+        self.inner.first()
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&T> {
+        self.inner.last()
+    }
+}
+
+impl<T> SortedVec<T>
+where
+    T: Ord,
+{
+    pub fn insert(&mut self, v: T) {
+        let res = self.inner.binary_search(&v);
+        let index = match res {
+            Ok(found_at) => found_at,
+            Err(insert_at) => insert_at,
+        };
+        self.inner.insert(index, v)
+    }
+
+    pub fn append(&mut self, v: T) -> Result<(), T> {
+        if let Some(last) = self.last() {
+            if last > &v {
+                return Err(v);
+            }
+        }
+
+        self.inner.push(v);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn find(&self, v: &T) -> Option<&T> {
+        let index = self.inner.binary_search(&v).ok()?;
+        Some(&self.inner[index])
+    }
+}
+
+impl<T> From<Vec<T>> for SortedVec<T> {
+    #[inline(always)]
+    fn from(v: Vec<T>) -> Self {
+        Self { inner: v }
+    }
+}
+
+impl<T> From<SortedVec<T>> for Vec<T> {
+    #[inline(always)]
+    fn from(v: SortedVec<T>) -> Self {
+        v.inner
+    }
+}
+
+impl<T> std::ops::Index<usize> for SortedVec<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn index(&self, index: usize) -> &T {
+        self.inner.index(index)
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for SortedVec<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.inner.index_mut(index)
+    }
+}
+
+impl<T> std::ops::Index<std::ops::Range<usize>> for SortedVec<T> {
+    type Output = [T];
+
+    #[inline(always)]
+    fn index(&self, index: std::ops::Range<usize>) -> &[T] {
+        self.inner.index(index)
+    }
+}
+
+impl<T> std::ops::IndexMut<std::ops::Range<usize>> for SortedVec<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, index: std::ops::Range<usize>) -> &mut [T] {
+        self.inner.index_mut(index)
+    }
+}
+
+impl<T> IntoIterator for SortedVec<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SortedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut SortedVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter_mut()
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // ...
 ////////////////////////////////////////////////////////////////////////////////
 

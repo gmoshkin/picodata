@@ -1,27 +1,56 @@
+use crate::cas;
+use crate::catalog::buckets::index_of_bucket_id_column;
 use crate::catalog::buckets::BucketRecord;
+use crate::catalog::buckets::BucketState;
 use crate::catalog::buckets::Buckets;
+use crate::catalog::buckets::BUCKET_ID_MIN;
+use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::column_name;
+use crate::error_code::ErrorCode;
+use crate::proc_name;
 use crate::replicaset::Replicaset;
+use crate::rpc::sharding::proc_copy_buckets;
 use crate::schema::ADMIN_ID;
+use crate::storage::snapshot::SpaceDump;
+use crate::storage::Replicasets;
 use crate::storage::SystemTable;
+use crate::storage::ToEntryIter;
 use crate::tlog;
+use crate::topology_cache::TopologyCacheRef;
 use crate::traft::error::to_error_other;
 use crate::traft::error::Error;
 use crate::traft::node;
 use crate::traft::op::Dml;
+use crate::traft::op::Op;
+use crate::traft::RaftIndex;
 use crate::util::update_ops;
 use crate::util::NoYieldsRefCell;
+use crate::util::SortedVec;
 use crate::Result;
 use ::tarantool::fiber::r#async::watch;
+use futures::future::try_join_all;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 use tarantool::error::BoxError;
+use tarantool::error::Error as TntError;
+use tarantool::error::IntoBoxError;
 use tarantool::fiber;
 use tarantool::fiber::r#async::timeout::IntoTimeout;
+use tarantool::index::IteratorType;
+use tarantool::msgpack::ValueIter;
+use tarantool::space::Space;
+use tarantool::space::SpaceId;
+use tarantool::space::UpdateOps;
 use tarantool::time::Instant;
+use tarantool::transaction::transaction;
+use tarantool::tuple::RawBytes;
+use tarantool::tuple::TupleBuffer;
+
+type ArrayWriter = tarantool::msgpack::ArrayWriter<std::io::Cursor<Vec<u8>>>;
 
 ////////////////////////////////////////////////////////////////////////////////
 // BucketsInfo
@@ -186,6 +215,16 @@ impl BucketRanges {
         self.inner.iter()
     }
 
+    #[inline]
+    pub fn bucket_id_min(&self) -> Option<u64> {
+        self.inner.first().map(|r| r.bucket_id_start)
+    }
+
+    #[inline]
+    pub fn bucket_id_max(&self) -> Option<u64> {
+        self.inner.last().map(|r| r.bucket_id_end)
+    }
+
     /// Inserts the new range. Returns `Some(old)` if there was already a range
     /// with the smae `bucket_id_start` value. Otherwise returns `None`.
     pub fn insert(&mut self, new_range: BucketRecord) -> Option<BucketRecord> {
@@ -209,34 +248,6 @@ impl BucketRanges {
         }
     }
 
-    pub fn lookup(&self, bucket_id: u64) -> Option<(&BucketRecord, usize, bool)> {
-        let res = self
-            .inner
-            .binary_search_by_key(&bucket_id, |r| r.bucket_id_start);
-        match res {
-            Ok(found_at) => {
-                let range = &self.inner[found_at];
-                debug_assert!(
-                    bucket_id <= range.bucket_id_end,
-                    "{bucket_id} <= {}",
-                    range.bucket_id_end
-                );
-                Some((range, found_at, true))
-            }
-            Err(insert_at) => {
-                if insert_at == 0 {
-                    return None;
-                }
-                let index = insert_at - 1;
-                let range = &self.inner[index];
-                if range.bucket_id_end < bucket_id {
-                    return None;
-                }
-                Some((range, index, false))
-            }
-        }
-    }
-
     pub fn remove_starting_at(&mut self, bucket_id_start: u64) -> Option<BucketRecord> {
         let Ok(index) = self
             .inner
@@ -247,18 +258,23 @@ impl BucketRanges {
         Some(self.inner.remove(index))
     }
 
-    /// Returns a range which starts at given `bucket_id_start`. Returns `None`
-    /// if no such range exists. Note that even if there's a range which
-    /// contains the given `bucket_id_start` but isn't started with it, we still
-    /// return `None`.
-    pub fn get_starting_at(&self, bucket_id_start: u64) -> Option<&BucketRecord> {
-        let Ok(index) = self
+    /// Returns index of range which contains the given `bucket_id`.
+    /// Returns `None` if `bucket_id` is less than the minimum bucket id.
+    pub fn lookup(&self, bucket_id: u64) -> Option<usize> {
+        let res = self
             .inner
+            .binary_search_by_key(&bucket_id, |r| r.bucket_id_start);
+        match res {
+            Ok(found_at) => Some(found_at),
+            Err(insert_at) => insert_at.checked_sub(1),
+        }
+    }
+
+    #[inline(always)]
+    pub fn index_by_start(&self, bucket_id_start: u64) -> Option<usize> {
+        self.inner
             .binary_search_by_key(&bucket_id_start, |r| r.bucket_id_start)
-        else {
-            return None;
-        };
-        Some(&self.inner[index])
+            .ok()
     }
 
     /// Take the bucket range at index `donor_index` and make a vacant portion
@@ -476,8 +492,10 @@ impl BucketRanges {
         Ok(next_index)
     }
 
-    /// Taking a portion of given `size` from the vacant range at `vacancy_index`
+    /// Take a portion of given `size` from the vacant range at `vacancy_index`
     /// and set the new bucket range's `target_replicaset_name`.
+    ///
+    /// If `left` is `true` then the left part of the vacant range is occupied.
     ///
     /// `changes` is updated with [`Dml`] operations to the `_pico_bucket` system
     /// table.
@@ -487,6 +505,7 @@ impl BucketRanges {
     pub fn occupy_vacancy(
         &mut self,
         vacancy_index: usize,
+        left: bool,
         target_replicaset_name: SmolStr,
         size: u64,
         changes: &mut Vec<Dml>,
@@ -501,28 +520,138 @@ impl BucketRanges {
             affected_replicasets.insert(target_replicaset_name.clone());
         }
 
-        if size == range.count() {
+        let vacant_range_size = range.count();
+        if size == vacant_range_size {
             // The whole vacant range now has a new owner
-            range.make_non_vacant();
+            range.state = BucketState::Copying;
             range.target_replicaset_name = Some(target_replicaset_name);
 
             changes.push(Dml::insert(Buckets::TABLE_ID, range, ADMIN_ID)?);
-        } else {
+        } else if left {
             let mut new_vacant_range = range.clone();
             new_vacant_range.bucket_id_start += size;
 
             // This `range` is no longer vacant
-            range.make_non_vacant();
+            range.state = BucketState::Copying;
             range.target_replicaset_name = Some(target_replicaset_name);
-            range.bucket_id_end -= range.count() - size;
+            range.bucket_id_end -= vacant_range_size - size;
 
             changes.push(Dml::insert(Buckets::TABLE_ID, range, ADMIN_ID)?);
 
             // Insert a new smaller vacant range after this one
             self.inner.insert(next_index, new_vacant_range);
+        } else {
+            let vacant_range = range;
+            let mut range = vacant_range.clone();
+            vacant_range.bucket_id_end -= size;
+
+            // This `range` is no longer vacant
+            range.state = BucketState::Copying;
+            range.target_replicaset_name = Some(target_replicaset_name);
+            range.bucket_id_start += vacant_range_size - size;
+
+            changes.push(Dml::insert(Buckets::TABLE_ID, &range, ADMIN_ID)?);
+
+            // Insert the new occupied range after the vacant one
+            self.inner.insert(next_index, range);
         }
 
         Ok(next_index)
+    }
+
+    pub fn transfer_range(
+        &mut self,
+        bucket_id_start: u64,
+        bucket_id_end: u64,
+        changes: &mut Vec<Dml>,
+    ) -> Result<()> {
+        let index = self
+            .lookup(bucket_id_start)
+            .expect("should always be called with correct arguments");
+        let range = &mut self.inner[index];
+        debug_assert!(
+            range.bucket_id_start <= bucket_id_start,
+            "{range} {bucket_id_start}"
+        );
+        debug_assert!(
+            bucket_id_end <= range.bucket_id_end,
+            "{range} {bucket_id_end}"
+        );
+
+        let mut postfix_range = None;
+        if bucket_id_end < range.bucket_id_end {
+            // New sub-range is not the old ones postfix, need to insert a new
+            // postfix sub-range.
+            postfix_range = Some(range.clone());
+        }
+
+        if range.bucket_id_start < bucket_id_start {
+            // New sub-range is not the old range's prefix, update the old record
+            // with new bucket_id_end and insert a new transferred sub-range.
+            let mut new_range = range.clone();
+            let prefix_range = range;
+
+            let prefix_end = bucket_id_start - 1;
+            changes.push(Dml::update(
+                Buckets::TABLE_ID,
+                &prefix_range.primary_key(),
+                update_ops().into_assign(column_name!(BucketRecord, bucket_id_end), prefix_end)?,
+                ADMIN_ID,
+            )?);
+            prefix_range.bucket_id_end = prefix_end;
+
+            new_range.bucket_id_start = bucket_id_start;
+            changes.push(Dml::insert(Buckets::TABLE_ID, &new_range, ADMIN_ID)?);
+        } else {
+            // New sub-range is the old range's prefix, update the old record
+            // with new state, owner info and bucket_id_end if needed.
+            // XXX maybe it's better to just delete the old range and insert the
+            // neccessary number of new sub-ranges?
+            let new_range = range;
+
+            let mut update_ops = UpdateOps::new();
+            update_ops.assign(column_name!(BucketRecord, state), BucketState::Active)?;
+            new_range.state = BucketState::Active;
+
+            if let Some(target_replicaset_name) = new_range.target_replicaset_name.take() {
+                update_ops.assign(column_name!(BucketRecord, target_replicaset_name), &())?;
+                update_ops.assign(
+                    column_name!(BucketRecord, current_replicaset_name),
+                    &target_replicaset_name,
+                )?;
+                new_range.current_replicaset_name = target_replicaset_name;
+            }
+
+            if bucket_id_end < new_range.bucket_id_end {
+                update_ops.assign(column_name!(BucketRecord, bucket_id_end), bucket_id_end)?;
+                new_range.bucket_id_end = bucket_id_end;
+            }
+
+            if let Some(target_replicaset_name) = new_range.target_replicaset_name.take() {
+                new_range.current_replicaset_name = target_replicaset_name;
+            }
+            new_range.state = BucketState::Active;
+
+            changes.push(Dml::update(
+                Buckets::TABLE_ID,
+                &new_range.primary_key(),
+                update_ops,
+                ADMIN_ID,
+            )?);
+        }
+
+        let Some(mut postfix_range) = postfix_range else {
+            return Ok(());
+        };
+
+        // Insert a new postfix sub-range after the transferred one
+
+        postfix_range.bucket_id_start = bucket_id_end + 1;
+        changes.push(Dml::insert(Buckets::TABLE_ID, &postfix_range, ADMIN_ID)?);
+
+        self.inner.insert(index + 1, postfix_range);
+
+        Ok(())
     }
 
     pub fn remove_by_start(&mut self, bucket_id_start: u64) -> Option<BucketRecord> {
@@ -549,6 +678,8 @@ impl BucketRanges {
         Some(&self.inner[index])
     }
 
+    // TODO: should take `old` version of `self` and make sure there's no
+    // invalid `current_master_name` & `target_master_name` changes.
     pub fn validate_finished_state(&self, start: u64, end: u64) -> Result<()> {
         let mut curr_start = start;
 
@@ -655,12 +786,12 @@ impl RebalanceApplierLoop {
         let state_tx = state.clone();
 
         let fiber_id = fiber::Builder::new()
-            .name("rebalancer_applier_loop")
+            .name("rebalance_applier_loop")
             .func_async(async move {
                 let mut requested_status_rx = requested_status_rx;
                 let mut actual_status_tx = actual_status_tx;
                 loop {
-                    let res = rebalancer_applier_loop(
+                    let res = rebalance_applier_loop(
                         &mut requested_status_rx,
                         &mut actual_status_tx,
                         &state_tx,
@@ -699,6 +830,10 @@ impl RebalanceApplierLoop {
 
         loop {
             let (status, current_version) = self.actual_status.get();
+            tlog!(
+                Debug,
+                "rebalance applier status: {status:?}:{current_version}"
+            );
             if current_version >= waiting_for_version && status == RebalanceApplierStatus::Idle {
                 break;
             }
@@ -711,10 +846,12 @@ impl RebalanceApplierLoop {
                 .await;
 
             if fiber::clock() > deadline {
+                tlog!(Debug, "timed out waiting for rebalance applier");
                 return Err(Error::timeout());
             }
         }
 
+        tlog!(Debug, "rebalance applier done");
         Ok(true)
     }
 
@@ -733,68 +870,6 @@ impl RebalanceApplierLoop {
     }
 }
 
-async fn rebalancer_applier_loop(
-    requested_status: &mut watch::Receiver<(RebalanceApplierStatus, u64)>,
-    actual_status: &mut watch::Sender<(RebalanceApplierStatus, u64)>,
-    state: &Rc<NoYieldsRefCell<RebalanceApplierState>>,
-) -> Result<()> {
-    let (want_status, next_version) = requested_status.get();
-    if want_status == RebalanceApplierStatus::Idle {
-        _ = requested_status.changed().await;
-        return Ok(());
-    }
-
-    debug_assert_eq!(want_status, RebalanceApplierStatus::Rebalancing);
-
-    let node = node::global()?;
-    let my_tier_name = node.topology_cache.my_tier_name();
-    let my_replicaset_name = node.topology_cache.my_replicaset_name();
-    let topology_ref = node.topology_cache.get();
-
-    let mut copying = HashMap::new();
-
-    let info = topology_ref.buckets_info(my_tier_name)?;
-    for range in info.ranges.iter() {
-        if range.current_replicaset_name != my_replicaset_name {
-            continue;
-        }
-        if !range.is_copying() {
-            continue;
-        }
-
-        let target_replicaset_name = range.target_replicaset_name();
-        debug_assert_ne!(target_replicaset_name, &range.current_replicaset_name);
-
-        let ranges = copying
-            .entry(target_replicaset_name.clone())
-            .or_insert_with(|| vec![]);
-        ranges.push((range.bucket_id_start, range.bucket_id_end));
-    }
-
-    if copying.is_empty() {
-        _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
-    } else {
-        _ = actual_status.send((RebalanceApplierStatus::Rebalancing, next_version));
-    }
-
-    state.borrow_mut().copying = copying;
-
-    // TODO:
-    // - look through sharded spaces
-    // - find tuples matching ranges from `copying`
-    // - send CAS requests to update status in _pico_bucket
-    //    - batch updates based on some criteria:
-    //        - either amount of time spent copying data
-    //        - or number of tuples copied
-    //    - block until CAS request succeeded, so that other fibers can work
-    //      during that time
-    // - once all updates are done send CAS request to update
-    //   current_bucket_distribution_version in _pico_replicaset0
-    // - actual_status.send(Idle);
-
-    Ok(())
-}
-
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RebalanceApplierStatus {
     #[default]
@@ -811,5 +886,550 @@ impl RebalanceApplierStatus {
 
 #[derive(Default, Debug)]
 pub struct RebalanceApplierState {
-    pub copying: HashMap<SmolStr, Vec<(u64, u64)>>,
+    pub copying: Vec<((u64, u64), SmolStr)>,
+
+    pub detailed_status: &'static str,
+
+    /// ?
+    pub last_error: Option<BoxError>,
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// rebalancing sender
+////////////////////////////////////////////////////////////////////////////////
+
+async fn rebalance_applier_loop(
+    requested_status: &mut watch::Receiver<(RebalanceApplierStatus, u64)>,
+    actual_status: &mut watch::Sender<(RebalanceApplierStatus, u64)>,
+    state: &Rc<NoYieldsRefCell<RebalanceApplierState>>,
+) -> Result<()> {
+    let (want_status, next_version) = requested_status.get();
+    tlog!(Debug, "requested status: {want_status:?} {next_version}");
+    if want_status == RebalanceApplierStatus::Idle {
+        _ = requested_status.changed().await;
+        return Ok(());
+    }
+
+    // TODO take storage_ref or whatever vshard uses to mark the current storage as
+    // being not availabe for writes.
+    // Also it would be cool to just set the master as readonly, write? Because
+    // we don't need to write anything here. Except that we can't do that
+    // because there may be some rebalancing to this replicaset.... It would be
+    // great if we could just box.cfg { readonly = true } but have a way to
+    // override this for given writes.... Can you change box.cfg.readonly within
+    // a transaction??? Should try!!!
+
+    debug_assert_eq!(want_status, RebalanceApplierStatus::Rebalancing);
+
+    let node = node::global()?;
+    // XXX Maybe let's have a sepparate parameter for rebalancer timeouts?
+    // But than again maybe let's not...
+    let v: f64 = node
+        .storage
+        .db_config
+        .governor_common_rpc_timeout()
+        .expect("storage should never ever fail");
+    let timeout = Duration::from_secs_f64(v);
+
+    let applied = node.get_index();
+
+    let (data_transfers, state_updates) = get_bucket_ranges_updates(state)?;
+    let Some(state_updates) = state_updates else {
+        debug_assert!(data_transfers.is_none());
+        // No updates needed, rebalancing done
+        _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
+        state.borrow_mut().copying = vec![];
+        return Ok(());
+    };
+
+    _ = actual_status.send((RebalanceApplierStatus::Rebalancing, next_version));
+
+    if let Some(data_transfers) = data_transfers {
+        send_buckets_data_via_rpc(data_transfers, timeout).await?;
+    }
+
+    do_cas_requests(applied, state_updates, timeout)?;
+
+    // TODO:
+    // - send CAS requests to update status in _pico_bucket
+    //    - batch updates based on some criteria:
+    //        - either amount of time spent copying data
+    //        - or number of tuples copied
+    //    - block until CAS request succeeded, so that other fibers can work
+    //      during that time
+    // - once all updates are done send CAS request to update
+    //   current_bucket_distribution_version in _pico_replicaset0
+    // - actual_status.send(Idle);
+
+    Ok(())
+}
+
+type TableDataTransfers = HashMap<SmolStr, Vec<SpaceDump>>;
+
+fn get_bucket_ranges_updates(
+    state: &NoYieldsRefCell<RebalanceApplierState>,
+) -> Result<(Option<TableDataTransfers>, Option<Vec<Dml>>)> {
+    let node = node::global()?;
+    let my_tier_name = node.topology_cache.my_tier_name();
+    let my_tier_name = SmolStr::new(my_tier_name);
+    let my_replicaset_name = node.topology_cache.my_replicaset_name();
+    let my_replicaset_name = SmolStr::new(my_replicaset_name);
+    let topology_ref = node.topology_cache.get();
+    let target_bucket_distribution_version = topology_ref
+        .this_replicaset()
+        .target_bucket_distribution_version;
+
+    //
+    // check if there any bucket ranges which need to be copied in _pico_bucket
+    //
+
+    let mut ranges_to_copy = SmallVec::<[_; 16]>::new();
+
+    let bucket_ranges = &topology_ref.buckets_info(&my_tier_name)?.ranges;
+    for (range, range_index) in bucket_ranges.iter().zip(0..) {
+        if range.current_replicaset_name != my_replicaset_name {
+            continue;
+        }
+        if !range.is_copying() {
+            continue;
+        }
+
+        let target_replicaset_name = range.target_replicaset_name();
+        debug_assert_ne!(target_replicaset_name, &range.current_replicaset_name);
+
+        tlog!(Debug, "copying range {range}");
+        ranges_to_copy.push(range_index);
+    }
+
+    if ranges_to_copy.is_empty() {
+        // No buckets need to be copied
+        return Ok((None, None));
+    }
+
+    // TODO: do that vvvv
+    // state.borrow_mut().copying = ranges_to_copy.iter().cloned().collect();
+
+    let t0 = Instant::now_accurate();
+
+    //
+    // collect info about tables
+    //
+    // TODO: this info can be stored in TopologyCache and just updated each time
+    // an update to `_pico_table` arrives to raft_main_loop.
+    let mut sharded_tables = SmallVec::<[_; 16]>::new();
+
+    let tables = node.storage.tables.iter()?;
+    for table in tables {
+        let Some(tier_name) = table.distribution.tier_name() else {
+            continue;
+        };
+
+        if tier_name != my_tier_name {
+            continue;
+        }
+
+        // 0 is always the primary key
+        let index_id = 0;
+        let primary_index = node
+            .storage
+            .indexes
+            .get(table.id, index_id)?
+            .expect("every table has a corresponding primary index");
+        let column_index = index_of_bucket_id_column(&primary_index, &table.format);
+        sharded_tables.push((table.id, column_index));
+    }
+
+    // let mut tuples_by_target_and_table = HashMap::new();
+
+    let dmls = lookup_sharded_data_in_tables(
+        bucket_ranges,
+        &ranges_to_copy,
+        &sharded_tables,
+        true,
+        &my_replicaset_name,
+        target_bucket_distribution_version,
+    )?;
+    if let Some(dmls) = dmls {
+        // First we update the bucket ranges which don't contain no data.
+        return Ok((None, Some(dmls)));
+    }
+
+    return Err(to_error_other(format!("TODO: data transfers")).into());
+
+    // no_data_buckets_updates.push(Dml::update(
+    //     Buckets::TABLE_ID,
+    //     &(&my_tier_name, start),
+    //     update_ops()
+    //         .into_assign(column_name!(BucketRecord, bucket_id_end), new_end)?
+    //         .into_assign(
+    //             column_name!(BucketRecord, current_replicaset_name),
+    //             target_replicaset_name,
+    //         )?
+    //         .into_assign(column_name!(BucketRecord, target_replicaset_name), ())?
+    //         .into_assign(column_name!(BucketRecord, state), "active")?,
+    //     ADMIN_ID,
+    // )?);
+
+    let mut table_dumps_by_target = HashMap::new();
+    let mut dmls = vec![];
+
+    // for ((target_replicaset_name, table_id), array_writer) in tuples_by_target_and_table {
+    //     debug_assert_ne!(array_writer.len(), 0);
+
+    //     let tuples = array_writer.finish()?.into_inner();
+    //     // SAFETY: ArrayWriter guarantees the result is a valid msgpack array
+    //     let tuples = unsafe { TupleBuffer::from_vec_unchecked(tuples) };
+
+    //     let table_dumps = table_dumps_by_target
+    //         .entry(target_replicaset_name.clone())
+    //         .or_insert_with(Vec::new);
+    //     table_dumps.push(SpaceDump {
+    //         space_id: table_id,
+    //         tuples,
+    //     });
+    // }
+
+    let tuples_count = 1337; // FIXME remove
+    let elapsed = t0.elapsed();
+    tlog!(
+        Debug,
+        "collecting bucket data took {elapsed:?} [{} tables {tuples_count} tuples]",
+        69420 // FIXME: affected_tables.len()
+    );
+
+    Ok((Some(table_dumps_by_target), Some(dmls)))
+}
+
+fn lookup_sharded_data_in_tables(
+    all_bucket_ranges: &BucketRanges,
+    ranges_to_copy: &[usize],
+    sharded_tables: &[(SpaceId, u32)],
+    only_find_empty_ranges: bool,
+    my_replicaset_name: &str,
+    target_bucket_distribution_version: u64,
+) -> Result<Option<Vec<Dml>>> {
+    let mut table_data_by_target_and_table = HashMap::new();
+    let mut tuples_count = 0;
+
+    let mut first_pass_results = Vec::new();
+    let mut have_buckets_with_data = false;
+
+    // TODO: batching
+    // FIXME: instead of doing `for table in all_tables { for bucket in all_buckets {} }`
+    //  should do `for bucket in all_buckets { for table in all_tables {} }`
+    //  because that way we can split up the updates based on bucket ranges and
+    //  update bucket states quicker. Otherwise if the sending master crashes
+    //  during rebalancing it will have to resend all the data again...
+    //  You get what I'm saying?
+    //
+    //  Although there'll still be a problem of huge tables, we will still need
+    //  to send the whole buckets during one master's life. And if there's
+    //  connectivity problems we should pray to god that governor doesn't start
+    //  switching over the master!!! Just have to make sure to yield often I guess...
+    // TODO simplify this code, make it more similar to `make_distribution_changes`
+    for range_index in ranges_to_copy {
+        let range = &all_bucket_ranges[*range_index];
+
+        let mut seen_bucket_ids = SortedVec::new();
+
+        for (table_id, bucket_id_column) in sharded_tables {
+            // SAFETY: this is always safe actually
+            let index_by_bucket_id = unsafe {
+                tarantool::index::Index::from_ids_unchecked(
+                    *table_id,
+                    SHARDED_TABLE_BUCKET_ID_INDEX,
+                )
+            };
+
+            let mut iter = index_by_bucket_id
+                .select(IteratorType::GE, &[range.bucket_id_start])?
+                .peekable();
+
+            let Some(first_tuple) = iter.peek() else {
+                // No data in bucket `range`
+                continue;
+            };
+
+            let bucket_id: u64 = first_tuple
+                .field(*bucket_id_column)?
+                .expect("sharded tables always have bucket_id column");
+            if bucket_id > range.bucket_id_end {
+                // No data in bucket `range`
+                continue;
+            }
+
+            let mut array_writer = None;
+            if !only_find_empty_ranges {
+                array_writer = Some(
+                    table_data_by_target_and_table
+                        .entry((range.target_replicaset_name().clone(), *table_id))
+                        .or_insert_with(|| ArrayWriter::from_vec(vec![])),
+                );
+            }
+
+            for tuple in iter {
+                let bucket_id: u64 = tuple
+                    .field(*bucket_id_column)?
+                    .expect("sharded tables always have bucket_id");
+                if bucket_id > range.bucket_id_end {
+                    break;
+                }
+
+                // TODO check if threshold is reached and break out of the loop
+                seen_bucket_ids.insert(bucket_id);
+                if let Some(array_writer) = &mut array_writer {
+                    array_writer.push(tuple.data())?;
+                    tuples_count += 1;
+                }
+            }
+        }
+
+        if !seen_bucket_ids.is_empty() {
+            have_buckets_with_data = true;
+        }
+
+        if only_find_empty_ranges {
+            if range.count() as usize != seen_bucket_ids.len() {
+                // Some of the buckets weren't seen which means they don't
+                // contain any data and we can "transfer" them for free
+                first_pass_results.push((range, seen_bucket_ids));
+            }
+        }
+    }
+
+    let mut new_bucket_ranges = all_bucket_ranges.clone();
+    let mut changes_owned = vec![];
+
+    tlog!(Debug, "bucket ranges before: {new_bucket_ranges}");
+
+    if only_find_empty_ranges {
+        let changes = &mut changes_owned;
+        for (range, seen_bucket_ids) in first_pass_results {
+            debug_assert_ne!(range.count() as usize, seen_bucket_ids.len());
+            let Some(&first_seen_bid) = seen_bucket_ids.first() else {
+                // No table data in this bucket range, transfer the whole range
+                new_bucket_ranges.transfer_range(
+                    range.bucket_id_start,
+                    range.bucket_id_end,
+                    changes,
+                )?;
+                continue;
+            };
+
+            if first_seen_bid > range.bucket_id_start {
+                // No table data in this sub-range, transfer the sub-range
+                new_bucket_ranges.transfer_range(
+                    range.bucket_id_start,
+                    first_seen_bid - 1,
+                    changes,
+                )?;
+            }
+
+            for index in 1..seen_bucket_ids.len() {
+                let prev_seen_bid = seen_bucket_ids[index - 1];
+                let seen_bid = seen_bucket_ids[index];
+                if seen_bid == prev_seen_bid + 1 {
+                    // Consecutive bucket_id are in the same range
+                    continue;
+                }
+
+                // No table data in this sub-range, transfer the sub-range
+                new_bucket_ranges.transfer_range(prev_seen_bid + 1, seen_bid - 1, changes)?;
+            }
+
+            let &last_seen_bid = seen_bucket_ids.last().expect("already checked not empty");
+            if last_seen_bid < range.bucket_id_end {
+                new_bucket_ranges.transfer_range(
+                    last_seen_bid + 1,
+                    range.bucket_id_end,
+                    changes,
+                )?;
+            }
+        }
+
+        tlog!(Debug, "bucket ranges after: {new_bucket_ranges}");
+        new_bucket_ranges.validate_finished_state(
+            all_bucket_ranges
+                .bucket_id_min()
+                .expect("cannot be empty here"),
+            all_bucket_ranges
+                .bucket_id_max()
+                .expect("cannot be empty here"),
+        )?;
+
+        if !have_buckets_with_data {
+            changes.push(Dml::update(
+                Replicasets::TABLE_ID,
+                &[my_replicaset_name],
+                update_ops().into_assign(
+                    column_name!(Replicaset, current_bucket_distribution_version),
+                    target_bucket_distribution_version,
+                )?,
+                ADMIN_ID,
+            )?);
+        }
+
+        debug_assert!(!changes.is_empty());
+        return Ok(Some(changes_owned));
+    }
+
+    return Err(to_error_other(format!("TODO: data transfers")).into());
+
+    Ok(None)
+}
+
+fn do_cas_requests(applied: RaftIndex, dmls: Vec<Dml>, timeout: Duration) -> Result<()> {
+    tlog!(Debug, "sending cas request: {dmls:?}");
+    let op = Op::single_dml_or_batch(dmls);
+    let predicate = cas::Predicate::new(applied, []);
+    let request = cas::Request::new(op, predicate, ADMIN_ID)?;
+    let deadline = fiber::clock().saturating_add(timeout);
+    let res = cas::compare_and_swap_and_wait(&request, deadline)?;
+    // If a retriable error happens we just go to the next loop iteration and
+    // try again
+    res.no_retries()?;
+
+    Ok(())
+}
+
+pub async fn send_buckets_data_via_rpc(
+    table_dumps_by_target: HashMap<SmolStr, Vec<SpaceDump>>,
+    timeout: Duration,
+) -> Result<()> {
+    let node = node::global()?;
+    let topology_ref = node.topology_cache.get();
+
+    // TODO: handle master switchover
+    let mut replicaset_infos = HashMap::new();
+
+    for (target_replicaset_name, _) in &table_dumps_by_target {
+        let replicaset = topology_ref.replicaset_by_name(&target_replicaset_name)?;
+        let master_name = &replicaset.current_master_name;
+        let target_version = replicaset.target_bucket_distribution_version;
+        replicaset_infos.insert(
+            target_replicaset_name.clone(),
+            (master_name.clone(), target_version),
+        );
+    }
+
+    // TODO explain
+    drop(topology_ref);
+
+    let t0 = Instant::now_accurate();
+    let mut fs = vec![];
+
+    // TODO: better batching
+    for (target_replicaset_name, table_dumps) in table_dumps_by_target {
+        let (master_name, version) = &replicaset_infos
+            .get(&target_replicaset_name)
+            .expect("just inserted");
+        let rpc = crate::rpc::sharding::CopyBucketsRequest {
+            target_bucket_distribution_version: *version,
+            replicaset_name: target_replicaset_name.clone(),
+            table_dumps,
+            timeout,
+        };
+        let f = node.plugin_manager.pool.call(
+            master_name,
+            proc_name!(proc_copy_buckets),
+            &rpc,
+            timeout,
+        )?;
+        fs.push(async move {
+            let resp = f.await;
+            match resp {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let e = e.into_box_error();
+                    let loc = picodata_plugin::util::DisplayErrorLocation(&e);
+                    tlog!(Warning, "failed RPC proc_copy_buckets to {master_name} (replicaset {target_replicaset_name}): {loc}{e}");
+                    Err(e)
+                }
+            }
+        });
+    }
+
+    let elapsed = t0.elapsed();
+    tlog!(Debug, "sending bucket data took {elapsed:?}");
+
+    try_join_all(fs).await?;
+
+    Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// rebalancing receiver
+////////////////////////////////////////////////////////////////////////////////
+
+pub fn copy_buckets_receiver_side(
+    table_dumps: &[SpaceDump],
+    target_version_expected: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let node = node::global()?;
+
+    // XXX must check version after each yield
+    wait_for_bucket_distribution_version(node, target_version_expected, timeout)?;
+
+    // TODO: batching
+    let mut tuples_count = 0;
+    let mut tables_count = 0;
+    let t0 = std::time::Instant::now();
+    transaction(|| -> Result<_> {
+        // TODO Check if we can box.cfg { readonly = true } defer { box.cfg{ readonly = false } in here!!!
+        for space_dump in table_dumps {
+            tables_count += 1;
+
+            // SAFETY this is always safe actually
+            let space = unsafe { Space::from_id_unchecked(space_dump.space_id) };
+
+            let tuples = space_dump.tuples.as_ref();
+            let tuples = ValueIter::from_array(tuples).map_err(TntError::from)?;
+            tuples_count += tuples.len().expect("ValueIter::from_array sets the length");
+
+            for tuple in tuples {
+                space.replace(RawBytes::new(tuple))?;
+            }
+        }
+
+        Ok(())
+    })?;
+    tlog!(
+        Debug,
+        "restoring buckets took {:?} [{tables_count} tables, {tuples_count} tuples]",
+        t0.elapsed(),
+    );
+
+    Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// ...
+////////////////////////////////////////////////////////////////////////////////
+
+pub fn wait_for_bucket_distribution_version(
+    node: &node::Node,
+    target_version_expected: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = fiber::clock().saturating_add(timeout);
+    loop {
+        let target_version_actual = node
+            .topology_cache
+            .get()
+            .this_replicaset()
+            .target_bucket_distribution_version;
+        if target_version_actual > target_version_expected {
+            return Err(
+                BoxError::new(ErrorCode::BucketDistributionWrongVersion, format!("bucket distribution changed while processing the request: requested version {target_version_expected}, actual version {target_version_actual}")).into(),
+            );
+        }
+
+        if target_version_actual == target_version_expected {
+            return Ok(());
+        }
+
+        let timeout = deadline.duration_since(fiber::clock());
+        node.wait_index(node.get_index() + 1, timeout)?;
+    }
 }

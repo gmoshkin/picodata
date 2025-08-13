@@ -379,7 +379,12 @@ impl InternalInfo<'static> {
             let rebalance_applier = node.rebalance_applier_loop.state.borrow();
             info.rebalance_applier_status = Some(format_smolstr!("{rebalance_applier_status:?}"));
             info.rebalance_applier_status_version = Some(version);
-            info.rebalance_applier_copying_ranges = rebalance_applier.copying.clone();
+            for ((start, end), target_replicaset_name) in &rebalance_applier.copying {
+                info.rebalance_applier_copying_ranges
+                    .entry(target_replicaset_name.clone())
+                    .or_insert_with(Vec::new)
+                    .push((*start, *end));
+            }
         }
 
         info

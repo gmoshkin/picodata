@@ -8,7 +8,9 @@
 use crate::access_control::user_by_id;
 use crate::access_control::UserMetadata;
 use crate::catalog;
+use crate::catalog::buckets::index_of_bucket_id_column;
 use crate::catalog::buckets::Buckets;
+use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
 use crate::catalog::governor_queue::GovernorOpStatus;
 use crate::config::apply_parameter;
 use crate::config::PicodataConfig;
@@ -1999,7 +2001,6 @@ impl NodeImpl {
                 engine,
                 owner,
             } => {
-                let mut last_pk_part_index = 0;
                 for pk_part in &mut primary_key {
                     let name = &pk_part.field;
                     let field_index = format.iter().zip(0..).find(|(f, _)| f.name == *name);
@@ -2031,7 +2032,6 @@ impl NodeImpl {
                     // right here.
                     pk_part.r#type = Some(field_type);
                     pk_part.is_nullable = Some(field.is_nullable);
-                    last_pk_part_index = last_pk_part_index.max(index);
                 }
 
                 let primary_key_def = IndexDef {
@@ -2067,8 +2067,11 @@ impl NodeImpl {
                         // bucket_id to go closer to the beginning of the tuple,
                         // but this will require to update primary key part
                         // indexes, so somebody should do that at some point.
-                        let bucket_id_index = last_pk_part_index + 1;
-                        format.insert(bucket_id_index as _, ("bucket_id", SFT::Unsigned).into());
+                        let bucket_id_index = index_of_bucket_id_column(&primary_key_def, &format);
+                        format.insert(
+                            bucket_id_index as _,
+                            (DEFAULT_BUCKET_ID_COLUMN_NAME, SFT::Unsigned).into(),
+                        );
                     }
                 }
 

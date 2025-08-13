@@ -1,5 +1,8 @@
 use crate::config::PicodataConfig;
 use crate::governor::plan::get_first_ready_replicaset_in_tier;
+use crate::sharding::copy_buckets_receiver_side;
+use crate::sharding::wait_for_bucket_distribution_version;
+use crate::storage::snapshot::SpaceDump;
 use crate::storage::space_by_name;
 use crate::storage::ToEntryIter;
 use crate::storage::TABLE_ID_BUCKET;
@@ -8,6 +11,7 @@ use crate::traft::error::Error;
 use crate::traft::Result;
 use crate::traft::{node, RaftIndex, RaftTerm};
 use crate::vshard::{ReplicasetSpec, VshardConfig};
+use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::time::Duration;
 use tarantool::fiber;
@@ -306,6 +310,7 @@ crate::define_rpc_request! {
 }
 
 crate::define_rpc_request! {
+    // TODO rename rebalancing -> resharding
     fn proc_bucket_rebalancing(req: BucketRebalancingRequest) -> Result<BucketRebalancingResponse> {
         let deadline = fiber::clock().saturating_add(req.timeout);
         let node = node::global()?;
@@ -329,5 +334,34 @@ crate::define_rpc_request! {
     /// Response to [`BucketRebalancingRequest`].
     pub struct BucketRebalancingResponse {
         pub done: bool,
+    }
+}
+
+crate::define_rpc_request! {
+    fn proc_copy_buckets(req: CopyBucketsRequest) -> Result<CopyBucketsResponse> {
+        let node = node::global()?;
+
+        let topology_ref = node.topology_cache.get();
+        let this_replicaset = topology_ref.this_replicaset();
+        if this_replicaset.name != req.replicaset_name {
+            tlog!(Error, "request for replicaset {} arrived to replicaset {}", this_replicaset.name, req.replicaset_name);
+            return Err(Error::other(format!("request for replicaset {} arrived to replicaset {}", this_replicaset.name, req.replicaset_name)));
+        }
+
+        copy_buckets_receiver_side(&req.table_dumps, req.target_bucket_distribution_version, req.timeout)?;
+
+        Ok(CopyBucketsResponse {})
+    }
+
+    pub struct CopyBucketsRequest {
+        pub target_bucket_distribution_version: u64,
+        /// Just for sanity checking
+        pub replicaset_name: SmolStr,
+        pub table_dumps: Vec<SpaceDump>,
+        pub timeout: Duration,
+    }
+
+    /// Response to [`CopyBucketsRequest`].
+    pub struct CopyBucketsResponse {
     }
 }

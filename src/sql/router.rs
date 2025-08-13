@@ -92,7 +92,7 @@ impl Tier {
     }
 }
 
-pub const DEFAULT_BUCKET_COLUMN: &str = "bucket_id";
+pub const DEFAULT_BUCKET_COLUMN: &str = crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
 
 /// Get the schema version for the given table.
 ///

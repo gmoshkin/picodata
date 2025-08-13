@@ -215,6 +215,7 @@ impl Loop {
     async fn iter_fn(
         State {
             governor_status,
+            last_status,
             storage,
             raft_storage,
             raft_status,
@@ -1496,6 +1497,14 @@ impl Loop {
             }
         }
 
+        let status = governor_status.borrow().governor_loop_status;
+        if status == *last_status {
+            waker.mark_seen();
+            _ = waker.changed().timeout(rpc_timeout).await;
+        }
+
+        *last_status = status;
+
         // The step ended successfully
         governor_status
             .send_modify(|s| {
@@ -1521,6 +1530,7 @@ impl Loop {
 
         let state = State {
             governor_status: governor_status_tx,
+            last_status: "idle",
             storage,
             raft_storage,
             raft_status,
@@ -1588,6 +1598,7 @@ pub struct Loop {
 
 struct State {
     governor_status: watch::Sender<GovernorStatus>,
+    last_status: &'static str,
     storage: Catalog,
     raft_storage: RaftSpaceAccess,
     raft_status: watch::Receiver<Status>,

@@ -4,6 +4,7 @@ use super::sharding::{handle_sharding, handle_sharding_bootstrap};
 use super::GovernorBackoffManager;
 use crate::cas;
 use crate::catalog::buckets::BucketRecord;
+use crate::catalog::buckets::BucketState;
 use crate::catalog::buckets::Buckets;
 use crate::catalog::governor_queue::GovernorOperationDef;
 use crate::column_name;
@@ -1773,6 +1774,7 @@ fn make_initial_distribution(
 ) -> Result<Vec<Dml>> {
     let mut dmls = Vec::new();
 
+    let mut ranges = BucketRanges::default();
     let mut curr_start = start;
     for (replicaset_name, needed) in need_more_buckets {
         let bucket_id_end = curr_start + *needed - 1;
@@ -1780,16 +1782,19 @@ fn make_initial_distribution(
             tier_name: tier_name.clone(),
             bucket_id_start: curr_start,
             bucket_id_end,
-            state: SmolStr::new_static("active"),
+            state: BucketState::Active.into(),
             current_replicaset_name: (*replicaset_name).clone(),
             // `None` means it's the same as current one.
             target_replicaset_name: None,
         };
 
         dmls.push(Dml::insert(Buckets::TABLE_ID, &new_record, ADMIN_ID)?);
+        ranges.insert(new_record);
 
         curr_start = bucket_id_end + 1;
     }
+
+    tlog!(Debug, "initial bucket ranges: {ranges}");
 
     debug_assert_eq!(curr_start, end + 1);
 
@@ -1806,6 +1811,8 @@ fn make_distribution_changes(
     mut need_more: Vec<(&SmolStr, u64)>,
 ) -> Result<Vec<Dml>> {
     debug_assert!(!ranges.is_empty(), "precondition");
+
+    tlog!(Debug, "bucket ranges before: {ranges}");
 
     let mut dmls = vec![];
     let mut affected_replicasets = HashSet::new();
@@ -1870,10 +1877,12 @@ fn make_distribution_changes(
                         *prev_extra -= piece_size;
                     }
 
-                    i_vacancy = ranges.grow_vacancy(
-                        i_vacancy,
+                    // FIXME: can't do that! i_vacancy - 1 may have a different
+                    // current_replicaset_name
+                    i_vacancy = ranges.make_vacancy(
                         i_vacancy - 1,
                         piece_size,
+                        false,
                         &mut dmls,
                         &mut affected_replicasets,
                     )?;
@@ -1894,10 +1903,10 @@ fn make_distribution_changes(
                         *next_extra -= piece_size;
                     }
 
-                    i_vacancy = ranges.grow_vacancy(
-                        i_vacancy,
+                    i_vacancy = ranges.make_vacancy(
                         i_vacancy + 1,
                         piece_size,
+                        true,
                         &mut dmls,
                         &mut affected_replicasets,
                     )?;
@@ -1942,9 +1951,10 @@ fn make_distribution_changes(
             }
 
             let i_match = if prev_matched { i - 1 } else { i + 1 };
-            i = ranges.extend_into_vacancy(
+            i = ranges.occupy_vacancy(
                 i,
-                i_match,
+                i_match < i,
+                name.clone(),
                 piece_size,
                 &mut dmls,
                 &mut affected_replicasets,
@@ -1966,6 +1976,7 @@ fn make_distribution_changes(
             let piece_size = vacant_range.count().min(needed_count);
             i = ranges.occupy_vacancy(
                 i,
+                true,
                 name.clone(),
                 piece_size,
                 &mut dmls,
@@ -1994,6 +2005,15 @@ fn make_distribution_changes(
             ADMIN_ID,
         )?);
     }
+
+    tlog!(Debug, "bucket ranges after: {ranges}");
+
+    /*
+         * That's completely wrong:
+    default_1_1 | 2025-08-12 23:37:42.796 [3300448] main/115/governor_loop V> bucket ranges before: [BucketRecord(default, 1..1500, active, default_1), BucketRecord(default, 1501..3000, active, default_2)]
+    default_1_1 | 2025-08-12 23:37:42.796 [3300448] main/115/governor_loop V> bucket ranges after: [BucketRecord(default, 1..1000, active, default_1), BucketRecord(default, 1001..2000, copying, default_1 -> default_3), BucketRecord(default, 2001..3000, active, default_2)]
+
+         */
 
     ranges.validate_finished_state(start, end)?;
 

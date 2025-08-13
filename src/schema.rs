@@ -1,5 +1,6 @@
 use crate::access_control::UserMetadataKind;
 use crate::cas;
+use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
 use crate::config::DEFAULT_USERNAME;
 use crate::instance::InstanceName;
 use crate::pico_service::pico_service_password;
@@ -16,6 +17,7 @@ use crate::util::effective_user_id;
 use ahash::AHashSet;
 use picodata_plugin::error_code::ErrorCode;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 use sql::ir::ddl::{Language, ParamDef};
 use sql::ir::value::Value as IrValue;
 use std::borrow::Cow;
@@ -260,7 +262,22 @@ impl Distribution {
 }
 
 fn default_bucket_id_field() -> String {
-    "bucket_id".into()
+    DEFAULT_BUCKET_ID_COLUMN_NAME.into()
+}
+
+impl Distribution {
+    /// For a sharded distribution returns name of tier which stores this table's data.
+    ///
+    /// Returns `None` if the table's distribution is not sharded.
+    ///
+    /// Note that at the moment the only non-sharded distribution is "global".
+    pub fn tier_name(&self) -> Option<&str> {
+        match self {
+            Self::ShardedImplicitly { tier, .. } => Some(tier),
+            Self::ShardedByField { field, tier } => Some(tier),
+            Self::Global => None,
+        }
+    }
 }
 
 ::tarantool::define_str_enum! {

@@ -98,6 +98,12 @@ tarantool::define_enum_with_introspection! {
         /// A raft snapshot read view is not available.
         RaftSnapshotReadViewNotAvailable = 10029,
 
+        /// Bucket distribution mismatch on sender and receiver.
+        ///
+        /// This can happen if bucket rabalancing was triggered while a
+        /// conflicting request was in flight.
+        BucketDistributionWrongVersion = 10030,
+
         /// Not an actual error code, just designates the start of the range.
         UserDefinedErrorCodesStart = 20000,
         // Plugin writers should use error codes in this range
