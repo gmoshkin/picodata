@@ -559,10 +559,11 @@ impl BucketRanges {
         Ok(next_index)
     }
 
-    pub fn transfer_range(
+    pub fn change_range_state(
         &mut self,
         bucket_id_start: u64,
         bucket_id_end: u64,
+        new_state: BucketState,
         changes: &mut Vec<Dml>,
     ) -> Result<()> {
         let index = self
@@ -577,6 +578,13 @@ impl BucketRanges {
             bucket_id_end <= range.bucket_id_end,
             "{range} {bucket_id_end}"
         );
+        if new_state == BucketState::Copied {
+            debug_assert!(range.state == BucketState::Copying);
+            debug_assert_ne!(
+                &range.current_replicaset_name,
+                range.target_replicaset_name()
+            );
+        }
 
         let mut postfix_range = None;
         if bucket_id_end < range.bucket_id_end {
@@ -584,6 +592,7 @@ impl BucketRanges {
             // postfix sub-range.
             postfix_range = Some(range.clone());
         }
+        let postfix_index;
 
         if range.bucket_id_start < bucket_id_start {
             // New sub-range is not the old range's prefix, update the old record
@@ -601,8 +610,22 @@ impl BucketRanges {
             prefix_range.bucket_id_end = prefix_end;
 
             new_range.bucket_id_start = bucket_id_start;
+            if new_state == BucketState::Active {
+                // State `active` means data is transferred so
+                // current_replicaset_name should be updated
+                if let Some(target_replicaset_name) = new_range.target_replicaset_name.take() {
+                    new_range.current_replicaset_name = target_replicaset_name;
+                }
+            }
+            new_range.state = new_state;
+            if bucket_id_end < new_range.bucket_id_end {
+                new_range.bucket_id_end = bucket_id_end;
+            }
             changes.push(Dml::insert(Buckets::TABLE_ID, &new_range, ADMIN_ID)?);
+            self.inner.insert(index + 1, new_range);
+            postfix_index = index + 2;
         } else {
+            postfix_index = index + 1;
             // New sub-range is the old range's prefix, update the old record
             // with new state, owner info and bucket_id_end if needed.
             // XXX maybe it's better to just delete the old range and insert the
@@ -610,17 +633,21 @@ impl BucketRanges {
             let new_range = range;
 
             let mut update_ops = UpdateOps::new();
-            update_ops.assign(column_name!(BucketRecord, state), BucketState::Active)?;
-            new_range.state = BucketState::Active;
 
-            if let Some(target_replicaset_name) = new_range.target_replicaset_name.take() {
-                update_ops.assign(column_name!(BucketRecord, target_replicaset_name), &())?;
-                update_ops.assign(
-                    column_name!(BucketRecord, current_replicaset_name),
-                    &target_replicaset_name,
-                )?;
-                new_range.current_replicaset_name = target_replicaset_name;
+            if new_state == BucketState::Active {
+                // State `active` means data is transferred so
+                // current_replicaset_name should be updated
+                if let Some(target_replicaset_name) = new_range.target_replicaset_name.take() {
+                    update_ops.assign(column_name!(BucketRecord, target_replicaset_name), &())?;
+                    update_ops.assign(
+                        column_name!(BucketRecord, current_replicaset_name),
+                        &target_replicaset_name,
+                    )?;
+                    new_range.current_replicaset_name = target_replicaset_name;
+                }
             }
+            update_ops.assign(column_name!(BucketRecord, state), &new_state)?;
+            new_range.state = BucketState::Active;
 
             if bucket_id_end < new_range.bucket_id_end {
                 update_ops.assign(column_name!(BucketRecord, bucket_id_end), bucket_id_end)?;
@@ -649,7 +676,7 @@ impl BucketRanges {
         postfix_range.bucket_id_start = bucket_id_end + 1;
         changes.push(Dml::insert(Buckets::TABLE_ID, &postfix_range, ADMIN_ID)?);
 
-        self.inner.insert(index + 1, postfix_range);
+        self.inner.insert(postfix_index, postfix_range);
 
         Ok(())
     }
@@ -702,10 +729,35 @@ impl BucketRanges {
                 .into());
             }
 
-            if range.is_vacant() {
-                return Err(
-                    invalid_bucket_ranges(self, format!("range #{i} is still vacant")).into(),
-                );
+            match range.state {
+                BucketState::Vacant => {
+                    // BucketState::Vacant is purely intermidiate, should never be persisted
+                    return Err(
+                        invalid_bucket_ranges(self, format!("range #{i} illegal state")).into(),
+                    );
+                }
+                BucketState::Active if range.target_replicaset_name.is_some() => {
+                    // Active buckets must don't have a target_replicaset_name,
+                    // only current_replicaset_name
+                    return Err(invalid_bucket_ranges(
+                        self,
+                        format!("range #{i} state & target replicaset mismatch"),
+                    )
+                    .into());
+                }
+                BucketState::Copying | BucketState::Copied | BucketState::AbortingCopy
+                    if range.target_replicaset_name() == &range.current_replicaset_name =>
+                {
+                    // Copying, Copied & AbortingCopy always have
+                    // target_replicaset_name != None & != current_replicaset_name,
+                    // because the buckets are being transferred
+                    return Err(invalid_bucket_ranges(
+                        self,
+                        format!("range #{i} state & target/current replicaset mismatch"),
+                    )
+                    .into());
+                }
+                _ => {}
             }
 
             curr_start = range.bucket_id_end + 1;
@@ -933,9 +985,8 @@ async fn rebalance_applier_loop(
 
     let applied = node.get_index();
 
-    let (data_transfers, state_updates) = get_bucket_ranges_updates(state)?;
-    let Some(state_updates) = state_updates else {
-        debug_assert!(data_transfers.is_none());
+    let res = get_bucket_ranges_updates(state)?;
+    let Some((data_transfers, state_updates)) = res else {
         // No updates needed, rebalancing done
         _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
         state.borrow_mut().copying = vec![];
@@ -968,7 +1019,7 @@ type TableDataTransfers = HashMap<SmolStr, Vec<SpaceDump>>;
 
 fn get_bucket_ranges_updates(
     state: &NoYieldsRefCell<RebalanceApplierState>,
-) -> Result<(Option<TableDataTransfers>, Option<Vec<Dml>>)> {
+) -> Result<Option<(Option<TableDataTransfers>, Vec<Dml>)>> {
     let node = node::global()?;
     let my_tier_name = node.topology_cache.my_tier_name();
     let my_tier_name = SmolStr::new(my_tier_name);
@@ -1003,13 +1054,11 @@ fn get_bucket_ranges_updates(
 
     if ranges_to_copy.is_empty() {
         // No buckets need to be copied
-        return Ok((None, None));
+        return Ok(None);
     }
 
     // TODO: do that vvvv
     // state.borrow_mut().copying = ranges_to_copy.iter().cloned().collect();
-
-    let t0 = Instant::now_accurate();
 
     //
     // collect info about tables
@@ -1041,7 +1090,7 @@ fn get_bucket_ranges_updates(
 
     // let mut tuples_by_target_and_table = HashMap::new();
 
-    let dmls = lookup_sharded_data_in_tables(
+    let res = lookup_sharded_data_in_tables(
         bucket_ranges,
         &ranges_to_copy,
         &sharded_tables,
@@ -1049,55 +1098,25 @@ fn get_bucket_ranges_updates(
         &my_replicaset_name,
         target_bucket_distribution_version,
     )?;
-    if let Some(dmls) = dmls {
+    if let Some((data_transfers, dmls)) = res {
+        // No data transfers, because first we look for empty ranges.
+        debug_assert_eq!(data_transfers, None);
         // First we update the bucket ranges which don't contain no data.
-        return Ok((None, Some(dmls)));
+        return Ok(Some((None, dmls)));
     }
 
-    return Err(to_error_other(format!("TODO: data transfers")).into());
+    let res = lookup_sharded_data_in_tables(
+        bucket_ranges,
+        &ranges_to_copy,
+        &sharded_tables,
+        false,
+        &my_replicaset_name,
+        target_bucket_distribution_version,
+    )?;
+    let (data_transfers, dmls) = res.expect("ranges_to_copy is not empty so something should be here");
+    let data_transfers = data_transfers.expect("if there was not data to transfer we wouldn't've gotten here");
 
-    // no_data_buckets_updates.push(Dml::update(
-    //     Buckets::TABLE_ID,
-    //     &(&my_tier_name, start),
-    //     update_ops()
-    //         .into_assign(column_name!(BucketRecord, bucket_id_end), new_end)?
-    //         .into_assign(
-    //             column_name!(BucketRecord, current_replicaset_name),
-    //             target_replicaset_name,
-    //         )?
-    //         .into_assign(column_name!(BucketRecord, target_replicaset_name), ())?
-    //         .into_assign(column_name!(BucketRecord, state), "active")?,
-    //     ADMIN_ID,
-    // )?);
-
-    let mut table_dumps_by_target = HashMap::new();
-    let mut dmls = vec![];
-
-    // for ((target_replicaset_name, table_id), array_writer) in tuples_by_target_and_table {
-    //     debug_assert_ne!(array_writer.len(), 0);
-
-    //     let tuples = array_writer.finish()?.into_inner();
-    //     // SAFETY: ArrayWriter guarantees the result is a valid msgpack array
-    //     let tuples = unsafe { TupleBuffer::from_vec_unchecked(tuples) };
-
-    //     let table_dumps = table_dumps_by_target
-    //         .entry(target_replicaset_name.clone())
-    //         .or_insert_with(Vec::new);
-    //     table_dumps.push(SpaceDump {
-    //         space_id: table_id,
-    //         tuples,
-    //     });
-    // }
-
-    let tuples_count = 1337; // FIXME remove
-    let elapsed = t0.elapsed();
-    tlog!(
-        Debug,
-        "collecting bucket data took {elapsed:?} [{} tables {tuples_count} tuples]",
-        69420 // FIXME: affected_tables.len()
-    );
-
-    Ok((Some(table_dumps_by_target), Some(dmls)))
+    Ok(Some((Some(data_transfers), dmls)))
 }
 
 fn lookup_sharded_data_in_tables(
@@ -1107,12 +1126,15 @@ fn lookup_sharded_data_in_tables(
     only_find_empty_ranges: bool,
     my_replicaset_name: &str,
     target_bucket_distribution_version: u64,
-) -> Result<Option<Vec<Dml>>> {
-    let mut table_data_by_target_and_table = HashMap::new();
+) -> Result<Option<( Option<HashMap<SmolStr, Vec<SpaceDump>>>, Vec<Dml>)>> {
+    let mut data_by_target_and_table = HashMap::new();
     let mut tuples_count = 0;
 
     let mut first_pass_results = Vec::new();
     let mut have_buckets_with_data = false;
+    let mut have_buckets_without_data = false;
+
+    let t0 = Instant::now_accurate();
 
     // TODO: batching
     // FIXME: instead of doing `for table in all_tables { for bucket in all_buckets {} }`
@@ -1161,7 +1183,7 @@ fn lookup_sharded_data_in_tables(
             let mut array_writer = None;
             if !only_find_empty_ranges {
                 array_writer = Some(
-                    table_data_by_target_and_table
+                    data_by_target_and_table
                         .entry((range.target_replicaset_name().clone(), *table_id))
                         .or_insert_with(|| ArrayWriter::from_vec(vec![])),
                 );
@@ -1188,8 +1210,9 @@ fn lookup_sharded_data_in_tables(
             have_buckets_with_data = true;
         }
 
-        if only_find_empty_ranges {
-            if range.count() as usize != seen_bucket_ids.len() {
+        if range.count() as usize != seen_bucket_ids.len() {
+            have_buckets_without_data = true;
+            if only_find_empty_ranges {
                 // Some of the buckets weren't seen which means they don't
                 // contain any data and we can "transfer" them for free
                 first_pass_results.push((range, seen_bucket_ids));
@@ -1203,14 +1226,18 @@ fn lookup_sharded_data_in_tables(
     tlog!(Debug, "bucket ranges before: {new_bucket_ranges}");
 
     if only_find_empty_ranges {
+        //
+        // updates for _pico_bucket
+        //
         let changes = &mut changes_owned;
         for (range, seen_bucket_ids) in first_pass_results {
             debug_assert_ne!(range.count() as usize, seen_bucket_ids.len());
             let Some(&first_seen_bid) = seen_bucket_ids.first() else {
                 // No table data in this bucket range, transfer the whole range
-                new_bucket_ranges.transfer_range(
+                new_bucket_ranges.change_range_state(
                     range.bucket_id_start,
                     range.bucket_id_end,
+                    BucketState::Active,
                     changes,
                 )?;
                 continue;
@@ -1218,9 +1245,10 @@ fn lookup_sharded_data_in_tables(
 
             if first_seen_bid > range.bucket_id_start {
                 // No table data in this sub-range, transfer the sub-range
-                new_bucket_ranges.transfer_range(
+                new_bucket_ranges.change_range_state(
                     range.bucket_id_start,
                     first_seen_bid - 1,
+                    BucketState::Active,
                     changes,
                 )?;
             }
@@ -1234,28 +1262,39 @@ fn lookup_sharded_data_in_tables(
                 }
 
                 // No table data in this sub-range, transfer the sub-range
-                new_bucket_ranges.transfer_range(prev_seen_bid + 1, seen_bid - 1, changes)?;
+                new_bucket_ranges.change_range_state(
+                    prev_seen_bid + 1,
+                    seen_bid - 1,
+                    BucketState::Active,
+                    changes,
+                )?;
             }
 
             let &last_seen_bid = seen_bucket_ids.last().expect("already checked not empty");
             if last_seen_bid < range.bucket_id_end {
-                new_bucket_ranges.transfer_range(
+                new_bucket_ranges.change_range_state(
                     last_seen_bid + 1,
                     range.bucket_id_end,
+                    BucketState::Active,
                     changes,
                 )?;
             }
         }
 
         tlog!(Debug, "bucket ranges after: {new_bucket_ranges}");
-        new_bucket_ranges.validate_finished_state(
+        let res = new_bucket_ranges.validate_finished_state(
             all_bucket_ranges
                 .bucket_id_min()
                 .expect("cannot be empty here"),
             all_bucket_ranges
                 .bucket_id_max()
                 .expect("cannot be empty here"),
-        )?;
+        );
+        if cfg!(debug_assertions) {
+            res.unwrap();
+        } else {
+            res?;
+        }
 
         if !have_buckets_with_data {
             changes.push(Dml::update(
@@ -1270,12 +1309,83 @@ fn lookup_sharded_data_in_tables(
         }
 
         debug_assert!(!changes.is_empty());
-        return Ok(Some(changes_owned));
+        return Ok(Some((None, changes_owned)));
     }
 
-    return Err(to_error_other(format!("TODO: data transfers")).into());
+    debug_assert!(!have_buckets_without_data);
+    debug_assert!(first_pass_results.is_empty());
 
-    Ok(None)
+    //
+    // updates for _pico_bucket
+    //
+    let changes = &mut changes_owned;
+    // FIXME: this doesn't work if we're batching updates
+    for range_index in ranges_to_copy {
+        let range = &all_bucket_ranges[*range_index];
+        new_bucket_ranges.change_range_state(
+            range.bucket_id_start,
+            range.bucket_id_end,
+            BucketState::Copied,
+            changes,
+        )?;
+    }
+    debug_assert!(!changes.is_empty());
+
+    tlog!(Debug, "bucket ranges after: {new_bucket_ranges}");
+    let res = new_bucket_ranges.validate_finished_state(
+        all_bucket_ranges
+            .bucket_id_min()
+            .expect("cannot be empty here"),
+        all_bucket_ranges
+            .bucket_id_max()
+            .expect("cannot be empty here"),
+    );
+    if cfg!(debug_assertions) {
+        res.unwrap();
+    } else {
+        res?;
+    }
+
+    // After all data is transferred we bump the versions
+    // FIXME this is wrong, we should also delete old data
+    changes.push(Dml::update(
+        Replicasets::TABLE_ID,
+        &[my_replicaset_name],
+        update_ops().into_assign(
+            column_name!(Replicaset, current_bucket_distribution_version),
+            target_bucket_distribution_version,
+        )?,
+        ADMIN_ID,
+    )?);
+
+    //
+    // sharded data transfers
+    //
+    let mut table_data_by_target = HashMap::new();
+    let mut affected_tables = HashSet::new();
+    for ((target_replicaset_name, table_id), array_writer) in data_by_target_and_table {
+        debug_assert_ne!(array_writer.len(), 0);
+
+        affected_tables.insert(table_id);
+
+        let tuples = array_writer.finish()?.into_inner();
+        // SAFETY: ArrayWriter guarantees the result is a valid msgpack array
+        let tuples = unsafe { TupleBuffer::from_vec_unchecked(tuples) };
+
+        let table_dumps = table_data_by_target
+            .entry(target_replicaset_name.clone())
+            .or_insert_with(Vec::new);
+        table_dumps.push(SpaceDump {
+            space_id: table_id,
+            tuples,
+        });
+    }
+
+    let table_count = affected_tables.len();
+    let elapsed = t0.elapsed();
+    tlog!(Debug, "prepared sharding data for tranfser, elapsed {elapsed:?} [{table_count} tables {tuples_count} tuples]");
+
+    Ok(Some((Some(table_data_by_target), changes_owned)))
 }
 
 fn do_cas_requests(applied: RaftIndex, dmls: Vec<Dml>, timeout: Duration) -> Result<()> {
@@ -1402,10 +1512,6 @@ pub fn copy_buckets_receiver_side(
 
     Ok(())
 }
-
-////////////////////////////////////////////////////////////////////////////////
-// ...
-////////////////////////////////////////////////////////////////////////////////
 
 pub fn wait_for_bucket_distribution_version(
     node: &node::Node,

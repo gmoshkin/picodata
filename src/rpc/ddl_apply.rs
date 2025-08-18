@@ -117,7 +117,7 @@ crate::define_rpc_request! {
         pub term: RaftTerm,
         pub applied: RaftIndex,
         pub timeout: Duration,
-        pub tier: Option<String>,
+        pub tier: Option<SmolStr>,
     }
 
     pub enum Response {

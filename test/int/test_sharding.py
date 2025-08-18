@@ -417,10 +417,13 @@ def test_is_bucket_rebalancing_means_data_migration(cluster: Cluster):
 
     data = i1.eval("return box.space.sharded_table:select()")
     bucket_ids_of_table = set([tuple[bucket_id_index_in_format] for tuple in data])
+    del data
 
     # in picodata amount of buckets fixed and equal to 3000
     all_bucket_ids = set([i + 1 for i in range(3000)])
     assert len(all_bucket_ids - bucket_ids_of_table) == 0
+    del all_bucket_ids
+    del bucket_ids_of_table
 
     for _ in range(9):
         cluster.add_instance()

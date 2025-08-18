@@ -2003,8 +2003,8 @@ impl NodeImpl {
             } => {
                 for pk_part in &mut primary_key {
                     let name = &pk_part.field;
-                    let field_index = format.iter().zip(0..).find(|(f, _)| f.name == *name);
-                    let Some((field, index)) = field_index else {
+                    let field = format.iter().find(|f| f.name == *name);
+                    let Some(field) = field else {
                         // Ddl prepare operations should be verified before being proposed,
                         // so this shouldn't ever happen. But ignoring this is safe anyway,
                         // because proc_apply_schema_change will catch the error and ddl will be aborted.

@@ -637,7 +637,7 @@ pub(super) fn action_plan<'i>(
 
         if let Ddl::TruncateTable { id, .. } = ddl {
             let table_def = tables.get(id).expect("failed to get table_def");
-            tier = table_def.distribution.in_tier();
+            tier = table_def.distribution.in_tier().map(SmolStr::new);
 
             if tier.is_none() {
                 // This is a TRUNCATE on global table. RPC is not required, the
@@ -1247,7 +1247,7 @@ pub mod stage {
             /// Tier name on which schema change should be applied.
             /// If specified, change application should be skipped
             /// for other tiers.
-            pub tier: Option<&'i str>,
+            pub tier: Option<SmolStr>,
             /// These are masters of all the replicasets in the cluster
             /// (their instance names with corresponding tier names).
             pub targets: Vec<(&'i InstanceName, &'i String)>,

@@ -157,6 +157,7 @@ impl std::fmt::Debug for BucketRecord {
 pub enum BucketState {
     Active,
     Copying,
+    // TODO rename to `Duplicated`? `Replicated`?
     Copied,
     AbortingCopy,
     #[default]

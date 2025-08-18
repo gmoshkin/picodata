@@ -873,7 +873,7 @@ pub struct SnapshotData {
 }
 impl Encode for SnapshotData {}
 
-#[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize)]
+#[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize, PartialEq, Eq)]
 pub struct SpaceDump {
     pub space_id: SpaceId,
     #[serde(with = "serde_bytes")]
