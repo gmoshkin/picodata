@@ -14,9 +14,9 @@ use tarantool::tlua;
 use tarantool::tuple::{DecodeOwned, KeyDef, ToTupleBuffer};
 use tarantool::tuple::{RawBytes, Tuple};
 
-use crate::catalog::pico_bucket::PicoBucket;
 use crate::catalog::governor_queue::GovernorQueue;
 use crate::catalog::user_audit_policy::PicoUserAuditPolicy;
+use crate::catalog::pico_bucket::PicoBucket;
 use crate::config::{self, AlterSystemParameters};
 use crate::failure_domain::FailureDomain;
 use crate::governor::upgrade_operations;
