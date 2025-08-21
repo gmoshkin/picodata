@@ -843,8 +843,7 @@ impl ReshardingLoop {
     pub fn start() -> Self {
         let (requested_status_tx, requested_status_rx) =
             watch::channel((ReshardingStatus::Idle, 0));
-        let (actual_status_tx, actual_status_rx) =
-            watch::channel((ReshardingStatus::Idle, 0));
+        let (actual_status_tx, actual_status_rx) = watch::channel((ReshardingStatus::Idle, 0));
         let state = ReshardingState::default();
         let state = Rc::new(NoYieldsRefCell::new(state));
         let state_tx = state.clone();
@@ -855,12 +854,9 @@ impl ReshardingLoop {
                 let mut requested_status_rx = requested_status_rx;
                 let mut actual_status_tx = actual_status_tx;
                 loop {
-                    let res = resharding_loop(
-                        &mut requested_status_rx,
-                        &mut actual_status_tx,
-                        &state_tx,
-                    )
-                    .await;
+                    let res =
+                        resharding_loop(&mut requested_status_rx, &mut actual_status_tx, &state_tx)
+                            .await;
                     if let Err(e) = res {
                         tlog!(Warning, "unhandled error: {e}");
                         _ = requested_status_rx
@@ -894,10 +890,7 @@ impl ReshardingLoop {
 
         loop {
             let (status, current_version) = self.actual_status.get();
-            tlog!(
-                Debug,
-                "resharding status: {status:?}:{current_version}"
-            );
+            tlog!(Debug, "resharding status: {status:?}:{current_version}");
             if current_version >= waiting_for_version && status == ReshardingStatus::Idle {
                 break;
             }
@@ -1092,9 +1085,7 @@ struct ActualizeDistributionVersion {
     pub version_bump: Dml,
 }
 
-fn plan_a_sharding_action(
-    state: &NoYieldsRefCell<ReshardingState>,
-) -> Result<ReshardingAction> {
+fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<ReshardingAction> {
     let node = node::global()?;
     let my_tier_name = node.topology_cache.my_tier_name();
     let my_tier_name = SmolStr::new(my_tier_name);
