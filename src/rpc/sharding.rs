@@ -310,19 +310,18 @@ crate::define_rpc_request! {
 }
 
 crate::define_rpc_request! {
-    // TODO rename rebalancing -> resharding
-    fn proc_bucket_rebalancing(req: BucketRebalancingRequest) -> Result<BucketRebalancingResponse> {
+    fn proc_resharding(req: ReshardingRequest) -> Result<ReshardingResponse> {
         let deadline = fiber::clock().saturating_add(req.timeout);
         let node = node::global()?;
         node.wait_index(req.applied, req.timeout)?;
         node.status().check_term(req.term)?;
 
-        let done = fiber::block_on(node.rebalance_applier_loop.do_rebalancing(deadline))?;
+        let done = fiber::block_on(node.resharding_loop.do_resharding(deadline))?;
 
-        Ok(BucketRebalancingResponse { done })
+        Ok(ReshardingResponse { done })
     }
 
-    pub struct BucketRebalancingRequest {
+    pub struct ReshardingRequest {
         /// Current term of the sender.
         pub term: RaftTerm,
         /// Current applied index of the sender.
@@ -331,8 +330,8 @@ crate::define_rpc_request! {
         pub timeout: Duration,
     }
 
-    /// Response to [`BucketRebalancingRequest`].
-    pub struct BucketRebalancingResponse {
+    /// Response to [`ReshardingRequest`].
+    pub struct ReshardingResponse {
         pub done: bool,
     }
 }

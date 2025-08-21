@@ -181,7 +181,7 @@ pub struct Node {
     pub(crate) main_loop: MainLoop,
     pub(crate) governor_loop: governor::Loop,
     pub(crate) sentinel_loop: sentinel::Loop,
-    pub(crate) rebalance_applier_loop: crate::sharding::RebalanceApplierLoop,
+    pub(crate) resharding_loop: crate::sharding::ReshardingLoop,
     #[allow(unused)]
     pub(crate) pool: Rc<ConnectionPool>,
     status: watch::Receiver<Status>,
@@ -289,10 +289,10 @@ impl Node {
             sentinel::Loop::start(pool.clone(), status.clone(), instance_reachability.clone())
         };
 
-        let rebalance_applier_loop = if for_tests {
-            sharding::RebalanceApplierLoop::for_tests()
+        let resharding_loop = if for_tests {
+            sharding::ReshardingLoop::for_tests()
         } else {
-            sharding::RebalanceApplierLoop::start()
+            sharding::ReshardingLoop::start()
         };
 
         let node = Node {
@@ -300,7 +300,7 @@ impl Node {
             main_loop,
             governor_loop,
             sentinel_loop,
-            rebalance_applier_loop,
+            resharding_loop,
             pool,
             node_impl,
             topology_cache,

@@ -22,7 +22,7 @@ use crate::rpc::replication::proc_replication;
 use crate::rpc::replication::proc_replication_demote;
 use crate::rpc::replication::proc_replication_sync;
 use crate::rpc::sharding::bootstrap::proc_sharding_bootstrap;
-use crate::rpc::sharding::proc_bucket_rebalancing;
+use crate::rpc::sharding::proc_resharding;
 use crate::rpc::sharding::proc_sharding;
 use crate::rpc::sharding::proc_wait_bucket_count;
 use crate::schema::ADMIN_ID;
@@ -737,17 +737,17 @@ impl Loop {
                 }
             }
 
-            Plan::BucketRebalancing(BucketRebalancing { targets, rpc }) => {
+            Plan::Resharding(Resharding { targets, rpc }) => {
                 set_status!("bucket rebalancing");
                 let mut all_done = false;
                 governor_substep! {
-                    "rebalancing sharding buckets"
+                    "resharding buckets"
                     async {
                         let mut fs = vec![];
                         for master_name in &targets {
-                            tlog!(Info, "calling proc_bucket_rebalancing"; "instance_name" => %master_name);
+                            tlog!(Info, "calling proc_resharding"; "instance_name" => %master_name);
 
-                            let resp = pool.call(master_name, proc_name!(proc_bucket_rebalancing), &rpc, rpc_timeout)?;
+                            let resp = pool.call(master_name, proc_name!(proc_resharding), &rpc, rpc_timeout)?;
                             fs.push(async move {
                                 match resp.await {
                                     Ok(resp) => {
@@ -757,7 +757,7 @@ impl Loop {
                                         Ok(resp)
                                     }
                                     Err(e) => {
-                                        tlog!(Warning, "failed calling proc_bucket_rebalancing: {e}";
+                                        tlog!(Warning, "failed calling proc_resharding: {e}";
                                             "instance_name" => %master_name
                                         );
                                         Err(e)

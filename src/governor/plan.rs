@@ -386,13 +386,13 @@ pub(super) fn action_plan<'i>(
     ////////////////////////////////////////////////////////////////////////////
     // bucket rebalancing
     if let Some(targets) = get_bucket_rebalancing_requests(topology_ref)? {
-        let rpc = rpc::sharding::BucketRebalancingRequest {
+        let rpc = rpc::sharding::ReshardingRequest {
             term,
             applied,
             timeout: sync_timeout,
         };
 
-        return Ok(BucketRebalancing { targets, rpc }.into());
+        return Ok(Resharding { targets, rpc }.into());
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -1195,11 +1195,11 @@ pub mod stage {
             pub cas: cas::Request,
         }
 
-        pub struct BucketRebalancing {
+        pub struct Resharding {
             // TODO doc
             pub targets: Vec<InstanceName>,
             // TODO doc
-            pub rpc: rpc::sharding::BucketRebalancingRequest,
+            pub rpc: rpc::sharding::ReshardingRequest,
         }
 
         pub struct PrepareReplicasetForExpel {

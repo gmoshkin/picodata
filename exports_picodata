@@ -18,7 +18,6 @@ proc_apply_schema_change
 proc_apply_backup
 proc_backup_abort_clear
 proc_before_online
-proc_bucket_rebalancing
 proc_cas
 proc_cas_v2
 proc_copy_buckets
@@ -60,6 +59,7 @@ proc_read_index
 proc_replication
 proc_replication_demote
 proc_replication_sync
+proc_resharding
 proc_rpc_dispatch
 proc_runtime_info
 proc_runtime_info_v2

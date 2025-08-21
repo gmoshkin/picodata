@@ -327,13 +327,13 @@ pub struct InternalInfo<'a> {
     pub sentinel_fail_streak: Option<SerializableFailStreakInfo>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rebalance_applier_status: Option<SmolStr>,
+    pub resharding_status: Option<SmolStr>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rebalance_applier_status_version: Option<u64>,
+    pub resharding_status_version: Option<u64>,
 
     #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub rebalance_applier_copying_ranges: HashMap<SmolStr, Vec<(u64, u64)>>,
+    pub resharding_copying_ranges: HashMap<SmolStr, Vec<(u64, u64)>>,
 }
 
 impl tarantool::tuple::Encode for InternalInfo<'_> {}
@@ -374,13 +374,13 @@ impl InternalInfo<'static> {
             info.sentinel_fail_streak = Some(SerializableFailStreakInfo::new(fail_streak));
         }
 
-        let (rebalance_applier_status, version) = node.rebalance_applier_loop.actual_status.get();
-        if !rebalance_applier_status.is_idle() {
-            let rebalance_applier = node.rebalance_applier_loop.state.borrow();
-            info.rebalance_applier_status = Some(format_smolstr!("{rebalance_applier_status:?}"));
-            info.rebalance_applier_status_version = Some(version);
-            for ((start, end), target_replicaset_name) in &rebalance_applier.copying {
-                info.rebalance_applier_copying_ranges
+        let (resharding_status, version) = node.resharding_loop.actual_status.get();
+        if !resharding_status.is_idle() {
+            let resharding = node.resharding_loop.state.borrow();
+            info.resharding_status = Some(format_smolstr!("{resharding_status:?}"));
+            info.resharding_status_version = Some(version);
+            for ((start, end), target_replicaset_name) in &resharding.copying {
+                info.resharding_copying_ranges
                     .entry(target_replicaset_name.clone())
                     .or_insert_with(Vec::new)
                     .push((*start, *end));

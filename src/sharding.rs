@@ -825,37 +825,37 @@ impl std::fmt::Display for BucketRanges {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// RebalanceApplierLoop
+// ReshardingLoop
 ////////////////////////////////////////////////////////////////////////////////
 // TODO: move to other file?
 
-pub struct RebalanceApplierLoop {
+pub struct ReshardingLoop {
     #[allow(dead_code)]
     fiber_id: fiber::FiberId,
-    requested_status: watch::Sender<(RebalanceApplierStatus, u64)>,
-    pub actual_status: watch::Receiver<(RebalanceApplierStatus, u64)>,
-    pub state: Rc<NoYieldsRefCell<RebalanceApplierState>>,
+    requested_status: watch::Sender<(ReshardingStatus, u64)>,
+    pub actual_status: watch::Receiver<(ReshardingStatus, u64)>,
+    pub state: Rc<NoYieldsRefCell<ReshardingState>>,
 }
 
-const REBALANCE_APPLIER_SHORT_RETRY: Duration = Duration::from_millis(300);
+const RESHARDING_LOOP_SHORT_RETRY: Duration = Duration::from_millis(300);
 
-impl RebalanceApplierLoop {
+impl ReshardingLoop {
     pub fn start() -> Self {
         let (requested_status_tx, requested_status_rx) =
-            watch::channel((RebalanceApplierStatus::Idle, 0));
+            watch::channel((ReshardingStatus::Idle, 0));
         let (actual_status_tx, actual_status_rx) =
-            watch::channel((RebalanceApplierStatus::Idle, 0));
-        let state = RebalanceApplierState::default();
+            watch::channel((ReshardingStatus::Idle, 0));
+        let state = ReshardingState::default();
         let state = Rc::new(NoYieldsRefCell::new(state));
         let state_tx = state.clone();
 
         let fiber_id = fiber::Builder::new()
-            .name("rebalance_applier_loop")
+            .name("resharding_loop")
             .func_async(async move {
                 let mut requested_status_rx = requested_status_rx;
                 let mut actual_status_tx = actual_status_tx;
                 loop {
-                    let res = rebalance_applier_loop(
+                    let res = resharding_loop(
                         &mut requested_status_rx,
                         &mut actual_status_tx,
                         &state_tx,
@@ -865,7 +865,7 @@ impl RebalanceApplierLoop {
                         tlog!(Warning, "unhandled error: {e}");
                         _ = requested_status_rx
                             .changed()
-                            .timeout(REBALANCE_APPLIER_SHORT_RETRY)
+                            .timeout(RESHARDING_LOOP_SHORT_RETRY)
                             .await;
                     } else {
                         _ = requested_status_rx.changed().await;
@@ -884,21 +884,21 @@ impl RebalanceApplierLoop {
         }
     }
 
-    pub async fn do_rebalancing(&self, deadline: Instant) -> Result<bool> {
+    pub async fn do_resharding(&self, deadline: Instant) -> Result<bool> {
         let version = self.actual_status.get().1;
         let waiting_for_version = version + 1;
 
         _ = self
             .requested_status
-            .send((RebalanceApplierStatus::Rebalancing, waiting_for_version));
+            .send((ReshardingStatus::Resharding, waiting_for_version));
 
         loop {
             let (status, current_version) = self.actual_status.get();
             tlog!(
                 Debug,
-                "rebalance applier status: {status:?}:{current_version}"
+                "resharding status: {status:?}:{current_version}"
             );
-            if current_version >= waiting_for_version && status == RebalanceApplierStatus::Idle {
+            if current_version >= waiting_for_version && status == ReshardingStatus::Idle {
                 break;
             }
 
@@ -910,20 +910,20 @@ impl RebalanceApplierLoop {
                 .await;
 
             if fiber::clock() > deadline {
-                tlog!(Debug, "timed out waiting for rebalance applier");
+                tlog!(Debug, "timed out waiting for resharding to complete");
                 return Err(Error::timeout());
             }
         }
 
-        tlog!(Debug, "rebalance applier done");
+        tlog!(Debug, "resharding completed");
         Ok(true)
     }
 
     /// A dummy instance of this struct to be used in tests which don't care
     /// about the real behaviour.
     pub fn for_tests() -> Self {
-        let (requested_status, _) = watch::channel((RebalanceApplierStatus::Idle, 0));
-        let (_, actual_status) = watch::channel((RebalanceApplierStatus::Idle, 0));
+        let (requested_status, _) = watch::channel((ReshardingStatus::Idle, 0));
+        let (_, actual_status) = watch::channel((ReshardingStatus::Idle, 0));
 
         Self {
             fiber_id: 0,
@@ -935,14 +935,14 @@ impl RebalanceApplierLoop {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RebalanceApplierStatus {
+pub enum ReshardingStatus {
     #[default]
     Idle,
-    Rebalancing,
+    Resharding,
     CleaningUp,
 }
 
-impl RebalanceApplierStatus {
+impl ReshardingStatus {
     #[inline(always)]
     pub fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
@@ -950,7 +950,7 @@ impl RebalanceApplierStatus {
 }
 
 #[derive(Default, Debug)]
-pub struct RebalanceApplierState {
+pub struct ReshardingState {
     pub copying: Vec<((u64, u64), SmolStr)>,
 
     pub detailed_status: &'static str,
@@ -960,17 +960,17 @@ pub struct RebalanceApplierState {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// rebalancing sender
+// resharding_loop
 ////////////////////////////////////////////////////////////////////////////////
 
-async fn rebalance_applier_loop(
-    requested_status: &mut watch::Receiver<(RebalanceApplierStatus, u64)>,
-    actual_status: &mut watch::Sender<(RebalanceApplierStatus, u64)>,
-    state: &Rc<NoYieldsRefCell<RebalanceApplierState>>,
+async fn resharding_loop(
+    requested_status: &mut watch::Receiver<(ReshardingStatus, u64)>,
+    actual_status: &mut watch::Sender<(ReshardingStatus, u64)>,
+    state: &Rc<NoYieldsRefCell<ReshardingState>>,
 ) -> Result<()> {
     let (want_status, next_version) = requested_status.get();
     tlog!(Debug, "requested status: {want_status:?} {next_version}");
-    if want_status == RebalanceApplierStatus::Idle {
+    if want_status == ReshardingStatus::Idle {
         _ = requested_status.changed().await;
         return Ok(());
     }
@@ -986,10 +986,10 @@ async fn rebalance_applier_loop(
     // override this for given writes.... Can you change box.cfg.readonly within
     // a transaction??? Should try!!!
 
-    debug_assert_eq!(want_status, RebalanceApplierStatus::Rebalancing);
+    debug_assert_eq!(want_status, ReshardingStatus::Resharding);
 
     let node = node::global()?;
-    // XXX Maybe let's have a sepparate parameter for rebalancer timeouts?
+    // XXX Maybe let's have a sepparate parameter for resharding timeouts?
     // But than again maybe let's not...
     let v: f64 = node
         .storage
@@ -1011,7 +1011,7 @@ async fn rebalance_applier_loop(
             table_data_by_target,
             state_updates,
         }) => {
-            _ = actual_status.send((RebalanceApplierStatus::Rebalancing, next_version));
+            _ = actual_status.send((ReshardingStatus::Resharding, next_version));
             send_buckets_data_via_rpc(table_data_by_target, timeout).await?;
             do_cas_requests(applied, state_updates, timeout)?;
         }
@@ -1019,7 +1019,7 @@ async fn rebalance_applier_loop(
             tables_keys,
             state_updates,
         }) => {
-            _ = actual_status.send((RebalanceApplierStatus::CleaningUp, next_version));
+            _ = actual_status.send((ReshardingStatus::CleaningUp, next_version));
             remove_buckets_data(&tables_keys)?;
             do_cas_requests(applied, state_updates, timeout)?;
         }
@@ -1027,8 +1027,8 @@ async fn rebalance_applier_loop(
             do_cas_requests(applied, vec![version_bump], timeout)?;
         }
         Action::GoIdle => {
-            // No updates needed, rebalancing done
-            _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
+            // No updates needed, resharding done
+            _ = actual_status.send((ReshardingStatus::Idle, next_version));
             state.borrow_mut().copying = vec![];
             return Ok(());
         }
@@ -1093,7 +1093,7 @@ struct ActualizeDistributionVersion {
 }
 
 fn plan_a_sharding_action(
-    state: &NoYieldsRefCell<RebalanceApplierState>,
+    state: &NoYieldsRefCell<ReshardingState>,
 ) -> Result<ReshardingAction> {
     let node = node::global()?;
     let my_tier_name = node.topology_cache.my_tier_name();
@@ -1281,7 +1281,7 @@ fn lookup_sharded_data_to_transfer(
     //  should do `for bucket in all_buckets { for table in all_tables {} }`
     //  because that way we can split up the updates based on bucket ranges and
     //  update bucket states quicker. Otherwise if the sending master crashes
-    //  during rebalancing it will have to resend all the data again...
+    //  during resharding it will have to resend all the data again...
     //  You get what I'm saying?
     //
     //  Although there'll still be a problem of huge tables, we will still need
@@ -1755,7 +1755,7 @@ pub fn remove_buckets_data(tables_keys: &[TableKeys]) -> Result<()> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// rebalancing receiver
+// resharding receiver
 ////////////////////////////////////////////////////////////////////////////////
 
 pub fn copy_buckets_receiver_side(
