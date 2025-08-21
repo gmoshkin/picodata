@@ -872,7 +872,7 @@ impl Loop {
                             return Ok(());
                         };
 
-                        if let Some(tier) = tier {
+                        if let Some(tier) = &tier {
                             // DDL should be applied only on a specific tier
                             // (e.g. case of TRUNCATE on sharded tables).
                             let map_callrw_res = vshard::ddl_map_callrw(tier, proc_name!(proc_apply_schema_change), rpc_timeout, &rpc);

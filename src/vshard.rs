@@ -29,6 +29,9 @@ use tarantool::tuple::ToTupleBuffer;
 
 use tarantool::tuple::Tuple;
 
+/// Vshard only manages spaces which have an index with this name.
+pub const INDEX_NAME_BUCKET_ID: &'static str = "bucket_id";
+
 fn is_vshard_not_initialized() -> crate::traft::Result<bool> {
     crate::tarantool::eval("return vshard == nil").map_err(TraftError::from)
 }

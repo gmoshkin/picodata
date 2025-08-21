@@ -447,48 +447,6 @@ impl Vshard for Tier {
     }
 }
 
-impl Vshard for &Tier {
-    fn bucket_count(&self) -> u64 {
-        self.bucket_count
-    }
-
-    fn get_random_bucket(&self) -> Buckets {
-        get_random_bucket(self)
-    }
-
-    fn determine_bucket_id(&self, s: &[&Value]) -> Result<u64, SbroadError> {
-        calculate_bucket_id(s, self.bucket_count())
-    }
-
-    fn exec_ir_on_buckets<'p>(
-        &self,
-        sub_plan: ExecutionPlan,
-        buckets: &Buckets,
-        port: &mut impl Port<'p>,
-    ) -> Result<(), SbroadError> {
-        let tier = self.name();
-        bucket_dispatch(
-            port,
-            self,
-            sub_plan,
-            buckets,
-            tier.as_ref().map(|s| s.as_str()),
-        )?;
-        Ok(())
-    }
-
-    fn exec_ir_on_any_node<'p>(
-        &self,
-        sub_plan: ExecutionPlan,
-        buckets: &Buckets,
-        port: &mut impl Port<'p>,
-    ) -> Result<(), SbroadError> {
-        let runtime = StorageRuntime::new();
-        runtime.exec_ir_on_any_node(sub_plan, buckets, port)?;
-        Ok(())
-    }
-}
-
 /// Router runtime configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::module_name_repetitions)]

@@ -1,3 +1,5 @@
+// FIXME: remove this
+#![allow(unused_imports)]
 use crate::cas;
 use crate::catalog::buckets::index_of_bucket_id_column;
 use crate::catalog::buckets::BucketRecord;
@@ -7,11 +9,11 @@ use crate::catalog::buckets::BUCKET_ID_MIN;
 use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::column_name;
 use crate::error_code::ErrorCode;
+use crate::error_or_panic;
 use crate::proc_name;
 use crate::replicaset::Replicaset;
 use crate::rpc::sharding::proc_copy_buckets;
 use crate::schema::ADMIN_ID;
-use crate::storage::snapshot::SpaceDump;
 use crate::storage::Replicasets;
 use crate::storage::SystemTable;
 use crate::storage::ToEntryIter;
@@ -26,9 +28,12 @@ use crate::traft::RaftIndex;
 use crate::util::update_ops;
 use crate::util::NoYieldsRefCell;
 use crate::util::SortedVec;
+use crate::vshard::INDEX_NAME_BUCKET_ID;
 use crate::Result;
 use ::tarantool::fiber::r#async::watch;
 use futures::future::try_join_all;
+use picodata_plugin::util::DisplayAsHexBytesLimitted;
+use picodata_plugin::util::RegionGuard;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
@@ -44,6 +49,7 @@ use tarantool::index::IteratorType;
 use tarantool::msgpack::ValueIter;
 use tarantool::space::Space;
 use tarantool::space::SpaceId;
+use tarantool::space::SystemSpace;
 use tarantool::space::UpdateOps;
 use tarantool::time::Instant;
 use tarantool::transaction::transaction;
@@ -163,12 +169,12 @@ impl TierBucketsInfo {
             .bucket_count_by_target_replicaset_name
             .get_mut(replicaset_name)
         else {
-            crate::warn_or_panic!("missing bucket count info when trying to remove buckets");
+            error_or_panic!("missing bucket count info when trying to remove buckets");
             return;
         };
 
         if *curr_count < to_remove {
-            crate::warn_or_panic!("attemp to subtract with overflow: replicaset_name: {replicaset_name}, curr_count: {curr_count}, to_remove: {to_remove}");
+            error_or_panic!("attemp to subtract with overflow: replicaset_name: {replicaset_name}, curr_count: {curr_count}, to_remove: {to_remove}");
             *curr_count = 0;
             return;
         }
@@ -566,6 +572,10 @@ impl BucketRanges {
         new_state: BucketState,
         changes: &mut Vec<Dml>,
     ) -> Result<()> {
+        tlog!(
+            Info,
+            "change_range_state({bucket_id_start}..{bucket_id_end}, {new_state:?})"
+        );
         let index = self
             .lookup(bucket_id_start)
             .expect("should always be called with correct arguments");
@@ -579,7 +589,7 @@ impl BucketRanges {
             "{range} {bucket_id_end}"
         );
         if new_state == BucketState::Copied {
-            debug_assert!(range.state == BucketState::Copying);
+            debug_assert_eq!(range.state, BucketState::Copying);
             debug_assert_ne!(
                 &range.current_replicaset_name,
                 range.target_replicaset_name()
@@ -777,7 +787,9 @@ impl BucketRanges {
 
 #[track_caller]
 fn invalid_bucket_ranges(ranges: &BucketRanges, message: String) -> BoxError {
-    to_error_other(format!("invalid bucket ranges {ranges}: {message}"))
+    to_error_other(format!(
+        "invalid bucket ranges: {message} [ranges: {ranges}]"
+    ))
 }
 
 impl std::ops::Index<usize> for BucketRanges {
@@ -927,6 +939,7 @@ pub enum RebalanceApplierStatus {
     #[default]
     Idle,
     Rebalancing,
+    CleaningUp,
 }
 
 impl RebalanceApplierStatus {
@@ -962,6 +975,8 @@ async fn rebalance_applier_loop(
         return Ok(());
     }
 
+    // TODO: check if we're still the replicaset master
+
     // TODO take storage_ref or whatever vshard uses to mark the current storage as
     // being not availabe for writes.
     // Also it would be cool to just set the master as readonly, write? Because
@@ -985,21 +1000,39 @@ async fn rebalance_applier_loop(
 
     let applied = node.get_index();
 
-    let res = get_bucket_ranges_updates(state)?;
-    let Some((data_transfers, state_updates)) = res else {
-        // No updates needed, rebalancing done
-        _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
-        state.borrow_mut().copying = vec![];
-        return Ok(());
-    };
+    let action = plan_a_sharding_action(state)?;
 
-    _ = actual_status.send((RebalanceApplierStatus::Rebalancing, next_version));
-
-    if let Some(data_transfers) = data_transfers {
-        send_buckets_data_via_rpc(data_transfers, timeout).await?;
+    type Action = ReshardingAction;
+    match action {
+        Action::TransferEmptyBuckets(TransferEmptyBuckets { state_updates }) => {
+            do_cas_requests(applied, state_updates, timeout)?;
+        }
+        Action::CopyShardedData(CopyShardedData {
+            table_data_by_target,
+            state_updates,
+        }) => {
+            _ = actual_status.send((RebalanceApplierStatus::Rebalancing, next_version));
+            send_buckets_data_via_rpc(table_data_by_target, timeout).await?;
+            do_cas_requests(applied, state_updates, timeout)?;
+        }
+        Action::RemoveCopiedBuckets(RemoveCopiedBuckets {
+            tables_keys,
+            state_updates,
+        }) => {
+            _ = actual_status.send((RebalanceApplierStatus::CleaningUp, next_version));
+            remove_buckets_data(&tables_keys)?;
+            do_cas_requests(applied, state_updates, timeout)?;
+        }
+        Action::ActualizeDistributionVersion(ActualizeDistributionVersion { version_bump }) => {
+            do_cas_requests(applied, vec![version_bump], timeout)?;
+        }
+        Action::GoIdle => {
+            // No updates needed, rebalancing done
+            _ = actual_status.send((RebalanceApplierStatus::Idle, next_version));
+            state.borrow_mut().copying = vec![];
+            return Ok(());
+        }
     }
-
-    do_cas_requests(applied, state_updates, timeout)?;
 
     // TODO:
     // - send CAS requests to update status in _pico_bucket
@@ -1015,11 +1048,53 @@ async fn rebalance_applier_loop(
     Ok(())
 }
 
-type TableDataTransfers = HashMap<SmolStr, Vec<SpaceDump>>;
+type TableDataTransfers = HashMap<SmolStr, Vec<TableData>>;
 
-fn get_bucket_ranges_updates(
+#[derive(Clone, Debug, ::serde::Serialize, ::serde::Deserialize, PartialEq, Eq)]
+pub struct TableData {
+    table_id: SpaceId,
+    /// Msgpack encoded array of tuples from the given table
+    #[serde(with = "serde_bytes")]
+    tuples: TupleBuffer,
+}
+impl ::tarantool::tuple::Encode for TableData {}
+
+enum ReshardingAction {
+    TransferEmptyBuckets(TransferEmptyBuckets),
+    CopyShardedData(CopyShardedData),
+    RemoveCopiedBuckets(RemoveCopiedBuckets),
+    ActualizeDistributionVersion(ActualizeDistributionVersion),
+    GoIdle,
+}
+
+struct TransferEmptyBuckets {
+    pub state_updates: Vec<Dml>,
+}
+
+struct CopyShardedData {
+    pub table_data_by_target: HashMap<SmolStr, Vec<TableData>>,
+    pub state_updates: Vec<Dml>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableKeys {
+    table_id: SpaceId,
+    /// Msgpack encoded array of keys from the given table
+    keys: TupleBuffer,
+}
+
+struct RemoveCopiedBuckets {
+    pub tables_keys: Vec<TableKeys>,
+    pub state_updates: Vec<Dml>,
+}
+
+struct ActualizeDistributionVersion {
+    pub version_bump: Dml,
+}
+
+fn plan_a_sharding_action(
     state: &NoYieldsRefCell<RebalanceApplierState>,
-) -> Result<Option<(Option<TableDataTransfers>, Vec<Dml>)>> {
+) -> Result<ReshardingAction> {
     let node = node::global()?;
     let my_tier_name = node.topology_cache.my_tier_name();
     let my_tier_name = SmolStr::new(my_tier_name);
@@ -1029,32 +1104,62 @@ fn get_bucket_ranges_updates(
     let target_bucket_distribution_version = topology_ref
         .this_replicaset()
         .target_bucket_distribution_version;
+    let current_bucket_distribution_version = topology_ref
+        .this_replicaset()
+        .current_bucket_distribution_version;
+
+    //
+    // check if bucket distribution version
+    //
+
+    if target_bucket_distribution_version == current_bucket_distribution_version {
+        // Version is already actualized which means no action is needed
+        return Ok(ReshardingAction::GoIdle);
+    }
 
     //
     // check if there any bucket ranges which need to be copied in _pico_bucket
     //
 
     let mut ranges_to_copy = SmallVec::<[_; 16]>::new();
+    let mut ranges_to_clear = SmallVec::<[_; 16]>::new();
 
     let bucket_ranges = &topology_ref.buckets_info(&my_tier_name)?.ranges;
     for (range, range_index) in bucket_ranges.iter().zip(0..) {
         if range.current_replicaset_name != my_replicaset_name {
             continue;
         }
-        if !range.is_copying() {
-            continue;
-        }
-
         let target_replicaset_name = range.target_replicaset_name();
-        debug_assert_ne!(target_replicaset_name, &range.current_replicaset_name);
 
-        tlog!(Debug, "copying range {range}");
-        ranges_to_copy.push(range_index);
+        if range.is_copying() {
+            debug_assert_ne!(target_replicaset_name, &range.current_replicaset_name);
+
+            tlog!(Debug, "copying range {range}");
+            ranges_to_copy.push(range_index);
+        } else if range.is_copied() {
+            debug_assert_ne!(target_replicaset_name, &range.current_replicaset_name);
+
+            tlog!(Debug, "clearing range {range}");
+            ranges_to_clear.push(range_index);
+        }
     }
 
-    if ranges_to_copy.is_empty() {
-        // No buckets need to be copied
-        return Ok(None);
+    if ranges_to_copy.is_empty() && ranges_to_clear.is_empty() {
+        // Bucket states are already up to date, just need to actualize the
+        // distribution version
+        let dml = Dml::update(
+            Replicasets::TABLE_ID,
+            &[my_replicaset_name],
+            update_ops().into_assign(
+                column_name!(Replicaset, current_bucket_distribution_version),
+                target_bucket_distribution_version,
+            )?,
+            ADMIN_ID,
+        )?;
+
+        return Ok(ReshardingAction::ActualizeDistributionVersion(
+            ActualizeDistributionVersion { version_bump: dml },
+        ));
     }
 
     // TODO: do that vvvv
@@ -1067,13 +1172,20 @@ fn get_bucket_ranges_updates(
     // an update to `_pico_table` arrives to raft_main_loop.
     let mut sharded_tables = SmallVec::<[_; 16]>::new();
 
-    let tables = node.storage.tables.iter()?;
-    for table in tables {
-        let Some(tier_name) = table.distribution.tier_name() else {
+    let tables = node.storage.pico_table.iter()?;
+    for table_def in tables {
+        let _table_name = &table_def.name;
+        let Some(tier_name) = table_def.distribution.tier_name() else {
             continue;
         };
 
         if tier_name != my_tier_name {
+            continue;
+        }
+
+        let table = space_from_id(table_def.id);
+        if let Some(_index_bucket_id) = table.index(INDEX_NAME_BUCKET_ID) {
+            // This table is managed by vshard
             continue;
         }
 
@@ -1082,51 +1194,75 @@ fn get_bucket_ranges_updates(
         let primary_index = node
             .storage
             .indexes
-            .get(table.id, index_id)?
+            .get(table_def.id, index_id)?
             .expect("every table has a corresponding primary index");
-        let column_index = index_of_bucket_id_column(&primary_index, &table.format);
-        sharded_tables.push((table.id, column_index));
+        let column_index = index_of_bucket_id_column(&primary_index, &table_def.format);
+        sharded_tables.push((table_def.id, column_index));
     }
 
     // let mut tuples_by_target_and_table = HashMap::new();
 
-    let res = lookup_sharded_data_in_tables(
-        bucket_ranges,
-        &ranges_to_copy,
-        &sharded_tables,
-        true,
-        &my_replicaset_name,
-        target_bucket_distribution_version,
-    )?;
-    if let Some((data_transfers, dmls)) = res {
-        // No data transfers, because first we look for empty ranges.
-        debug_assert_eq!(data_transfers, None);
-        // First we update the bucket ranges which don't contain no data.
-        return Ok(Some((None, dmls)));
+    if !ranges_to_copy.is_empty() {
+        let res = lookup_sharded_data_to_transfer(
+            bucket_ranges,
+            &ranges_to_copy,
+            &sharded_tables,
+            true,
+            &my_replicaset_name,
+        )?;
+        if let Some((data_transfers, dmls)) = res {
+            // No data transfers, because first we look for empty ranges.
+            debug_assert_eq!(data_transfers, None);
+            // First we update the bucket ranges which don't contain no data.
+            return Ok(ReshardingAction::TransferEmptyBuckets(
+                TransferEmptyBuckets {
+                    state_updates: dmls,
+                },
+            ));
+        }
+
+        let res = lookup_sharded_data_to_transfer(
+            bucket_ranges,
+            &ranges_to_copy,
+            &sharded_tables,
+            false,
+            &my_replicaset_name,
+        )?;
+        let (data_transfers, dmls) =
+            res.expect("ranges_to_copy is not empty so something should be here");
+        let data_transfers =
+            data_transfers.expect("if there was not data to transfer we wouldn't've gotten here");
+
+        return Ok(ReshardingAction::CopyShardedData(CopyShardedData {
+            table_data_by_target: data_transfers,
+            state_updates: dmls,
+        }));
     }
 
-    let res = lookup_sharded_data_in_tables(
-        bucket_ranges,
-        &ranges_to_copy,
-        &sharded_tables,
-        false,
-        &my_replicaset_name,
-        target_bucket_distribution_version,
-    )?;
-    let (data_transfers, dmls) = res.expect("ranges_to_copy is not empty so something should be here");
-    let data_transfers = data_transfers.expect("if there was not data to transfer we wouldn't've gotten here");
+    if !ranges_to_clear.is_empty() {
+        let (data_to_delete, dmls) = lookup_sharded_data_to_delete(
+            bucket_ranges,
+            &ranges_to_clear,
+            &sharded_tables,
+            &my_replicaset_name,
+        )?;
 
-    Ok(Some((Some(data_transfers), dmls)))
+        return Ok(ReshardingAction::RemoveCopiedBuckets(RemoveCopiedBuckets {
+            tables_keys: data_to_delete,
+            state_updates: dmls,
+        }));
+    }
+
+    unreachable!()
 }
 
-fn lookup_sharded_data_in_tables(
+fn lookup_sharded_data_to_transfer(
     all_bucket_ranges: &BucketRanges,
     ranges_to_copy: &[usize],
     sharded_tables: &[(SpaceId, u32)],
     only_find_empty_ranges: bool,
     my_replicaset_name: &str,
-    target_bucket_distribution_version: u64,
-) -> Result<Option<( Option<HashMap<SmolStr, Vec<SpaceDump>>>, Vec<Dml>)>> {
+) -> Result<Option<(Option<TableDataTransfers>, Vec<Dml>)>> {
     let mut data_by_target_and_table = HashMap::new();
     let mut tuples_count = 0;
 
@@ -1135,6 +1271,10 @@ fn lookup_sharded_data_in_tables(
     let mut have_buckets_without_data = false;
 
     let t0 = Instant::now_accurate();
+
+    //
+    // collect data from sharded tables
+    //
 
     // TODO: batching
     // FIXME: instead of doing `for table in all_tables { for bucket in all_buckets {} }`
@@ -1155,13 +1295,7 @@ fn lookup_sharded_data_in_tables(
         let mut seen_bucket_ids = SortedVec::new();
 
         for (table_id, bucket_id_column) in sharded_tables {
-            // SAFETY: this is always safe actually
-            let index_by_bucket_id = unsafe {
-                tarantool::index::Index::from_ids_unchecked(
-                    *table_id,
-                    SHARDED_TABLE_BUCKET_ID_INDEX,
-                )
-            };
+            let index_by_bucket_id = index_from_ids(*table_id, SHARDED_TABLE_BUCKET_ID_INDEX);
 
             let mut iter = index_by_bucket_id
                 .select(IteratorType::GE, &[range.bucket_id_start])?
@@ -1200,7 +1334,7 @@ fn lookup_sharded_data_in_tables(
                 // TODO check if threshold is reached and break out of the loop
                 seen_bucket_ids.insert(bucket_id);
                 if let Some(array_writer) = &mut array_writer {
-                    array_writer.push(tuple.data())?;
+                    array_writer.push_raw(tuple.data())?;
                     tuples_count += 1;
                 }
             }
@@ -1226,6 +1360,10 @@ fn lookup_sharded_data_in_tables(
     tlog!(Debug, "bucket ranges before: {new_bucket_ranges}");
 
     if only_find_empty_ranges {
+        if first_pass_results.is_empty() {
+            return Ok(None);
+        }
+
         //
         // updates for _pico_bucket
         //
@@ -1251,8 +1389,10 @@ fn lookup_sharded_data_in_tables(
                     BucketState::Active,
                     changes,
                 )?;
+                continue;
             }
 
+            tlog!(Debug, "seen_bucket_ids: {seen_bucket_ids:?}");
             for index in 1..seen_bucket_ids.len() {
                 let prev_seen_bid = seen_bucket_ids[index - 1];
                 let seen_bid = seen_bucket_ids[index];
@@ -1281,6 +1421,9 @@ fn lookup_sharded_data_in_tables(
             }
         }
 
+        // Already checked that `first_pass_results` is not empty
+        debug_assert!(!changes.is_empty());
+
         tlog!(Debug, "bucket ranges after: {new_bucket_ranges}");
         let res = new_bucket_ranges.validate_finished_state(
             all_bucket_ranges
@@ -1290,25 +1433,11 @@ fn lookup_sharded_data_in_tables(
                 .bucket_id_max()
                 .expect("cannot be empty here"),
         );
-        if cfg!(debug_assertions) {
-            res.unwrap();
-        } else {
-            res?;
+        if let Err(e) = res {
+            error_or_panic!("BucketRanges::validate_finished_state failed: {e}");
+            return Err(e);
         }
 
-        if !have_buckets_with_data {
-            changes.push(Dml::update(
-                Replicasets::TABLE_ID,
-                &[my_replicaset_name],
-                update_ops().into_assign(
-                    column_name!(Replicaset, current_bucket_distribution_version),
-                    target_bucket_distribution_version,
-                )?,
-                ADMIN_ID,
-            )?);
-        }
-
-        debug_assert!(!changes.is_empty());
         return Ok(Some((None, changes_owned)));
     }
 
@@ -1346,18 +1475,6 @@ fn lookup_sharded_data_in_tables(
         res?;
     }
 
-    // After all data is transferred we bump the versions
-    // FIXME this is wrong, we should also delete old data
-    changes.push(Dml::update(
-        Replicasets::TABLE_ID,
-        &[my_replicaset_name],
-        update_ops().into_assign(
-            column_name!(Replicaset, current_bucket_distribution_version),
-            target_bucket_distribution_version,
-        )?,
-        ADMIN_ID,
-    )?);
-
     //
     // sharded data transfers
     //
@@ -1368,17 +1485,12 @@ fn lookup_sharded_data_in_tables(
 
         affected_tables.insert(table_id);
 
-        let tuples = array_writer.finish()?.into_inner();
-        // SAFETY: ArrayWriter guarantees the result is a valid msgpack array
-        let tuples = unsafe { TupleBuffer::from_vec_unchecked(tuples) };
+        let tuples = array_writer_into_tuple_buffer(array_writer)?;
 
         let table_dumps = table_data_by_target
             .entry(target_replicaset_name.clone())
             .or_insert_with(Vec::new);
-        table_dumps.push(SpaceDump {
-            space_id: table_id,
-            tuples,
-        });
+        table_dumps.push(TableData { table_id, tuples });
     }
 
     let table_count = affected_tables.len();
@@ -1386,6 +1498,145 @@ fn lookup_sharded_data_in_tables(
     tlog!(Debug, "prepared sharding data for tranfser, elapsed {elapsed:?} [{table_count} tables {tuples_count} tuples]");
 
     Ok(Some((Some(table_data_by_target), changes_owned)))
+}
+
+fn lookup_sharded_data_to_delete(
+    all_bucket_ranges: &BucketRanges,
+    ranges_to_clear: &[usize],
+    sharded_tables: &[(SpaceId, u32)],
+    my_replicaset_name: &str,
+) -> Result<(Vec<TableKeys>, Vec<Dml>)> {
+    let mut data_by_table = HashMap::new();
+    let mut tuples_count = 0;
+
+    let t0 = Instant::now_accurate();
+
+    //
+    // collect tuple keys from sharded tables
+    //
+
+    // TODO: batching
+    // TODO: maybe can invert this loop, going over tables first should be faster
+    for range_index in ranges_to_clear {
+        let range = &all_bucket_ranges[*range_index];
+
+        let mut seen_bucket_ids = SortedVec::new();
+
+        for (table_id, bucket_id_column) in sharded_tables {
+            let index_by_bucket_id = index_from_ids(*table_id, SHARDED_TABLE_BUCKET_ID_INDEX);
+
+            let mut iter = index_by_bucket_id
+                .select(IteratorType::GE, &[range.bucket_id_start])?
+                .peekable();
+
+            let Some(first_tuple) = iter.peek() else {
+                // No data in bucket `range`
+                continue;
+            };
+
+            let bucket_id: u64 = first_tuple
+                .field(*bucket_id_column)?
+                .expect("sharded tables always have bucket_id column");
+            if bucket_id > range.bucket_id_end {
+                // No data in bucket `range`
+                continue;
+            }
+
+            // Always 0
+            let index_id_primary = 0;
+            let index_primary_key = index_from_ids(*table_id, index_id_primary);
+            let index_primary_key_meta = index_primary_key.meta()?;
+            let primary_key_def = index_primary_key_meta.to_key_def();
+
+            let array_writer = data_by_table
+                .entry(*table_id)
+                .or_insert_with(|| ArrayWriter::from_vec(vec![]));
+
+            for tuple in iter {
+                let bucket_id: u64 = tuple
+                    .field(*bucket_id_column)?
+                    .expect("sharded tables always have bucket_id");
+                if bucket_id > range.bucket_id_end {
+                    break;
+                }
+
+                #[cfg(debug_assertions)]
+                primary_key_def
+                    .validate_tuple(&tuple)
+                    .expect("came from the same space");
+
+                // `KeyDef::extract_key_raw` bellow allocates data on the region
+                // allocator, so we must clean it up afterwards
+                let _guard = RegionGuard::new();
+
+                // SAFETY: both key def and tuple came from the same space
+                let key_data = unsafe { primary_key_def.extract_key_raw(&tuple, -1)? };
+
+                // TODO check if threshold is reached and break out of the loop
+                seen_bucket_ids.insert(bucket_id);
+                array_writer.push_raw(key_data)?;
+                tuples_count += 1;
+            }
+        }
+    }
+
+    // Already checked that there's data that needs to be deleted
+    debug_assert!(!data_by_table.is_empty());
+
+    let mut new_bucket_ranges = all_bucket_ranges.clone();
+    let mut changes_owned = vec![];
+
+    tlog!(Debug, "bucket ranges before: {new_bucket_ranges}");
+
+    //
+    // updates for _pico_bucket
+    //
+    let changes = &mut changes_owned;
+    // FIXME: this doesn't work if we're batching updates
+    for range_index in ranges_to_clear {
+        let range = &all_bucket_ranges[*range_index];
+        new_bucket_ranges.change_range_state(
+            range.bucket_id_start,
+            range.bucket_id_end,
+            BucketState::Active,
+            changes,
+        )?;
+    }
+
+    // Already checked twice that there's data that needs to be deleted
+    debug_assert!(!changes.is_empty());
+
+    tlog!(Debug, "bucket ranges after: {new_bucket_ranges}");
+    let res = new_bucket_ranges.validate_finished_state(
+        all_bucket_ranges
+            .bucket_id_min()
+            .expect("cannot be empty here"),
+        all_bucket_ranges
+            .bucket_id_max()
+            .expect("cannot be empty here"),
+    );
+    if cfg!(debug_assertions) {
+        res.unwrap();
+    } else {
+        res?;
+    }
+
+    //
+    // sharded data deletes
+    //
+    let table_count = data_by_table.len();
+    let mut tables_keys = Vec::with_capacity(table_count);
+    for (table_id, array_writer) in data_by_table {
+        // If table has no data to remove we don't add it to the hash map
+        debug_assert_ne!(array_writer.len(), 0);
+        let keys = array_writer_into_tuple_buffer(array_writer)?;
+        tables_keys.push(TableKeys { table_id, keys });
+    }
+
+    let elapsed = t0.elapsed();
+    tlog!(Debug, "prepared sharding data for tranfser, elapsed {elapsed:?} [{table_count} tables {tuples_count} tuples]");
+
+    Ok((tables_keys, changes_owned))
 }
 
 fn do_cas_requests(applied: RaftIndex, dmls: Vec<Dml>, timeout: Duration) -> Result<()> {
@@ -1403,7 +1654,7 @@ fn do_cas_requests(applied: RaftIndex, dmls: Vec<Dml>, timeout: Duration) -> Res
 }
 
 pub async fn send_buckets_data_via_rpc(
-    table_dumps_by_target: HashMap<SmolStr, Vec<SpaceDump>>,
+    table_dumps_by_target: HashMap<SmolStr, Vec<TableData>>,
     timeout: Duration,
 ) -> Result<()> {
     let node = node::global()?;
@@ -1422,7 +1673,7 @@ pub async fn send_buckets_data_via_rpc(
         );
     }
 
-    // TODO explain
+    // Must be dropped before yielding
     drop(topology_ref);
 
     let t0 = Instant::now_accurate();
@@ -1467,12 +1718,48 @@ pub async fn send_buckets_data_via_rpc(
     Ok(())
 }
 
+pub fn remove_buckets_data(tables_keys: &[TableKeys]) -> Result<()> {
+    let mut tuples_count = 0;
+    let mut tables_count = 0;
+    let t0 = std::time::Instant::now();
+    transaction(|| -> Result<_> {
+        for table_keys in tables_keys {
+            tables_count += 1;
+
+            let space = space_from_id(table_keys.table_id);
+
+            let keys = table_keys.keys.as_ref();
+            let keys = ValueIter::from_array(keys).map_err(TntError::from)?;
+            tuples_count += keys.len().expect("ValueIter::from_array sets the length");
+
+            for key in keys {
+                if let Err(e) = space.delete(RawBytes::new(key)) {
+                    error_or_panic!(
+                        "failed deleting from table #{} key {}: {e}",
+                        table_keys.table_id,
+                        DisplayAsHexBytesLimitted(key)
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    })?;
+    tlog!(
+        Debug,
+        "deleting transferred buckets took {:?} [{tables_count} tables, {tuples_count} tuples]",
+        t0.elapsed(),
+    );
+
+    Ok(())
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // rebalancing receiver
 ////////////////////////////////////////////////////////////////////////////////
 
 pub fn copy_buckets_receiver_side(
-    table_dumps: &[SpaceDump],
+    tables_data: &[TableData],
     target_version_expected: u64,
     timeout: Duration,
 ) -> Result<()> {
@@ -1487,18 +1774,23 @@ pub fn copy_buckets_receiver_side(
     let t0 = std::time::Instant::now();
     transaction(|| -> Result<_> {
         // TODO Check if we can box.cfg { readonly = true } defer { box.cfg{ readonly = false } in here!!!
-        for space_dump in table_dumps {
+        for table_data in tables_data {
             tables_count += 1;
 
-            // SAFETY this is always safe actually
-            let space = unsafe { Space::from_id_unchecked(space_dump.space_id) };
+            let space = space_from_id(table_data.table_id);
 
-            let tuples = space_dump.tuples.as_ref();
+            let tuples = table_data.tuples.as_ref();
             let tuples = ValueIter::from_array(tuples).map_err(TntError::from)?;
             tuples_count += tuples.len().expect("ValueIter::from_array sets the length");
 
             for tuple in tuples {
-                space.replace(RawBytes::new(tuple))?;
+                if let Err(e) = space.replace(RawBytes::new(tuple)) {
+                    error_or_panic!(
+                        "failed inserting into table #{} tuple {}: {e}",
+                        table_data.table_id,
+                        DisplayAsHexBytesLimitted(tuple)
+                    );
+                }
             }
         }
 
@@ -1538,4 +1830,25 @@ pub fn wait_for_bucket_distribution_version(
         let timeout = deadline.duration_since(fiber::clock());
         node.wait_index(node.get_index() + 1, timeout)?;
     }
+}
+
+#[inline(always)]
+fn space_from_id(space_id: SpaceId) -> Space {
+    // SAFETY this is always safe actually
+    unsafe { Space::from_id_unchecked(space_id) }
+}
+
+#[inline(always)]
+fn index_from_ids(
+    space_id: SpaceId,
+    index_id: tarantool::index::IndexId,
+) -> tarantool::index::Index {
+    // SAFETY: this is always safe actually
+    unsafe { tarantool::index::Index::from_ids_unchecked(space_id, index_id) }
+}
+
+fn array_writer_into_tuple_buffer(writer: ArrayWriter) -> Result<TupleBuffer> {
+    let tuples = writer.finish()?.into_inner();
+    // SAFETY: ArrayWriter guarantees the result is a valid msgpack array
+    Ok(unsafe { TupleBuffer::from_vec_unchecked(tuples) })
 }

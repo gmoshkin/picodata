@@ -18,6 +18,7 @@ use crate::traft::error::Error as TraftError;
 use crate::traft::error::ErrorInfo;
 use crate::traft::node;
 use crate::traft::{RaftIndex, RaftTerm};
+use smol_str::SmolStr;
 use std::rc::Rc;
 use std::time::Duration;
 use tarantool::error::{BoxError, TarantoolErrorCode};

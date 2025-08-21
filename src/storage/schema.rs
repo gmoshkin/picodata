@@ -387,15 +387,14 @@ pub fn ddl_create_space_on_master(
         .pico_table
         .get(space_id)?
         .ok_or_else(|| Error::other(format!("space with id {space_id} not found")))?;
+    let table_name = &pico_table_def.name;
     // TODO: set defaults
     let tt_space_def = pico_table_def.to_space_metadata()?;
 
-    let pico_pk_def = storage.indexes.get(space_id, 0)?.ok_or_else(|| {
-        Error::other(format!(
-            "primary index for space {} not found",
-            pico_table_def.name
-        ))
-    })?;
+    let pico_pk_def = storage
+        .indexes
+        .get(space_id, 0)?
+        .ok_or_else(|| Error::other(format!("primary index for space {table_name} not found")))?;
     let tt_pk_def = pico_pk_def.to_index_metadata(&pico_table_def);
 
     let bucket_id_def = match &pico_table_def.distribution {
@@ -403,7 +402,7 @@ pub fn ddl_create_space_on_master(
             let index = IndexDef {
                 table_id: pico_table_def.id,
                 id: SHARDED_TABLE_BUCKET_ID_INDEX,
-                name: DEFAULT_BUCKET_ID_COLUMN_NAME.into(),
+                name: format!("{table_name}_bucket_id"),
                 ty: IndexType::Tree,
                 opts: vec![IndexOption::Unique(false)],
                 parts: vec![Part::field(DEFAULT_BUCKET_ID_COLUMN_NAME)

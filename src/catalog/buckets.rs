@@ -78,12 +78,17 @@ impl BucketRecord {
     /// Check if this range is vacant, i.e. doesn't belong to any replicaset.
     #[inline(always)]
     pub fn is_vacant(&self) -> bool {
-        self.state == BucketState::Vacant
+        matches!(self.state, BucketState::Vacant)
     }
 
     #[inline(always)]
     pub fn is_copying(&self) -> bool {
-        self.state == BucketState::Copying
+        matches!(self.state, BucketState::Copying)
+    }
+
+    #[inline(always)]
+    pub fn is_copied(&self) -> bool {
+        matches!(self.state, BucketState::Copied)
     }
 }
 
@@ -118,8 +123,9 @@ impl BucketRecord {
 
 impl std::fmt::Display for BucketRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "BucketRecord(")?;
-        write!(f, "{}, ", self.tier_name)?;
+        // write!(f, "BucketRecord(")?;
+        write!(f, "(")?;
+        // write!(f, "{}, ", self.tier_name)?;
         if self.bucket_id_start == self.bucket_id_end {
             write!(f, "{}, ", self.bucket_id_start)?;
         } else {

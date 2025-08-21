@@ -21,6 +21,7 @@ proc_before_online
 proc_bucket_rebalancing
 proc_cas
 proc_cas_v2
+proc_copy_buckets
 proc_disable_service
 proc_discover
 proc_enable_all_plugins

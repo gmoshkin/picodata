@@ -11,6 +11,7 @@ use crate::catalog;
 use crate::catalog::buckets::index_of_bucket_id_column;
 use crate::catalog::buckets::Buckets;
 use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
+use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::catalog::governor_queue::GovernorOpStatus;
 use crate::config::apply_parameter;
 use crate::config::PicodataConfig;
@@ -2072,6 +2073,8 @@ impl NodeImpl {
                             bucket_id_index as _,
                             (DEFAULT_BUCKET_ID_COLUMN_NAME, SFT::Unsigned).into(),
                         );
+                        // TODO: create index by bucket_id (there was already
+                        // this code here, we deleted in the past)
                     }
                 }
 

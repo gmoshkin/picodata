@@ -68,6 +68,16 @@ macro_rules! warn_or_panic {
 }
 
 #[macro_export]
+macro_rules! error_or_panic {
+    ($($arg:tt)*) => {{
+        $crate::tlog!(Error, $($arg)*);
+        if cfg!(debug_assertions) {
+            panic!($($arg)*);
+        }
+    }};
+}
+
+#[macro_export]
 macro_rules! stringify_debug {
     ($t:ty) => {{
         fn _check_debug<T: std::fmt::Debug>() {}
@@ -1036,13 +1046,21 @@ impl<T> SortedVec<T>
 where
     T: Ord,
 {
-    pub fn insert(&mut self, v: T) {
+    /// Inserts a value into the sorted array if it's not already in there.
+    ///
+    /// Returns whether the value was newly inserted. That is:
+    ///
+    /// - If the array did not previously contain this value, `true` is returned.
+    /// - If the array already contained this value, `false` is returned,
+    ///   and the array is not modified: original value is not replaced,
+    ///   and the value passed as argument is dropped.
+    pub fn insert(&mut self, v: T) -> bool {
         let res = self.inner.binary_search(&v);
-        let index = match res {
-            Ok(found_at) => found_at,
-            Err(insert_at) => insert_at,
+        let Err(insert_at) = res else {
+            return false;
         };
-        self.inner.insert(index, v)
+        self.inner.insert(insert_at, v);
+        true
     }
 
     pub fn append(&mut self, v: T) -> Result<(), T> {

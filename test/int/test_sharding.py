@@ -568,3 +568,101 @@ def test_backoff_proc_sharding(cluster: Cluster):
         "UPDATE _pico_tier SET target_vshard_config_version = target_vshard_config_version + 1 WHERE name = 'default'"
     )
     i1.wait_governor_status("idle")
+
+
+def test_sharding_simple(cluster: Cluster):
+    cluster.set_config_file(
+        yaml="""
+cluster:
+    name: test
+    tier:
+        default:
+        storage:
+            can_vote: false
+            replication_factor: 1
+"""
+    )
+
+    leader = cluster.add_instance(tier="default", wait_online=False)
+    storage_1 = cluster.add_instance(tier="storage", wait_online=False)
+    cluster.wait_online()
+
+    buckets = leader.sql("SELECT * FROM _pico_bucket")
+    assert buckets == [
+        ['default', 1, 3000, 'active', 'default_1', None],
+        ['storage', 1, 3000, 'active', 'storage_1', None],
+    ]
+
+    storage_2 = cluster.add_instance(tier="storage", wait_online=True)
+    buckets = leader.sql("SELECT * FROM _pico_bucket")
+    assert buckets == [
+        ['default', 1, 3000, 'active', 'default_1', None],
+        ['storage', 1, 1500, 'active', 'storage_1', None],
+        ['storage', 1501, 3000, 'active', 'storage_2', None],
+    ]
+
+
+def test_sharding_XXX(cluster: Cluster):
+    cluster.set_config_file(
+        yaml="""
+cluster:
+    name: test
+    tier:
+        default:
+        storage:
+            can_vote: false
+            replication_factor: 1
+"""
+    )
+
+    leader = cluster.add_instance(tier="default", wait_online=False)
+    storage_1 = cluster.add_instance(tier="storage", wait_online=False)
+    cluster.wait_online()
+
+    # create sharded table
+    leader.sql("CREATE TABLE test (id INT PRIMARY KEY, name TEXT) DISTRIBUTED BY (id) IN TIER storage")
+
+    #
+    # insert `batch_size` * `num_batches` into `test`
+    #
+    batch_size = 10
+    insert_sql = "INSERT INTO test VALUES " + ', '.join(["(?, ?)"] * batch_size)
+    import random
+    num_batches = 100
+    for i in range(num_batches):
+        values = []
+        for j in range(batch_size):
+            values.append(i * batch_size + j)
+            values.append(''.join(random.choices('abcdefghijklmnopqrstuvwxyz', k=10)))
+        leader.sql(insert_sql, *values)
+        del values
+
+    #
+    # initial distribution
+    #
+    buckets = leader.sql("SELECT * FROM _pico_bucket")
+    assert buckets == [
+        ['default', 1, 3000, 'active', 'default_1', None],
+        ['storage', 1, 3000, 'active', 'storage_1', None],
+    ]
+
+    space_size = storage_1.call("box.space.test:count")
+    assert space_size == batch_size * num_batches
+
+    #
+    # add new replicaset triggering the resharding
+    #
+    storage_2 = cluster.add_instance(tier="storage", wait_online=True)
+
+    buckets = leader.sql("SELECT * FROM _pico_bucket WHERE tier_name = 'storage'")
+    # assert buckets == [
+    #     ['storage', 1, 1500, 'active', 'storage_1', None],
+    #     ['storage', 1501, 3000, 'active', 'storage_2', None],
+    # ]
+    log.info(f"{buckets=}")
+
+    space_size = storage_1.call("box.space.test:count")
+    assert 0 < space_size < batch_size * num_batches
+
+    space_size = storage_2.call("box.space.test:count")
+    assert 0 < space_size < batch_size * num_batches

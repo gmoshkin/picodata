@@ -1,6 +1,5 @@
 use crate::access_control::UserMetadataKind;
 use crate::cas;
-use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
 use crate::config::DEFAULT_USERNAME;
 use crate::instance::InstanceName;
 use crate::pico_service::pico_service_password;
@@ -229,18 +228,21 @@ pub enum Distribution {
     /// which will be determined by a hash of the provided `sharding_key`.
     ShardedImplicitly {
         sharding_key: Vec<String>,
-        #[serde(default)]
         sharding_fn: ShardingFn,
         tier: String,
+        // TODO:
+        // sharding_impl: ShardingImpl,
     },
     /// Tuples will be explicitly sharded. E.g. sent to the bucket
     /// which id is provided by field that is specified here.
     ///
     /// Default field name: "bucket_id"
     ShardedByField {
-        #[serde(default = "default_bucket_id_field")]
         field: String,
         tier: String,
+        // TODO:
+        // #[serde(default = "legacy_sharding_impl")]
+        // sharding_impl: ShardingImpl,
     },
 }
 
@@ -265,6 +267,10 @@ fn default_bucket_id_field() -> String {
     DEFAULT_BUCKET_ID_COLUMN_NAME.into()
 }
 
+fn legacy_sharding_impl() -> ShardingImpl {
+    ShardingImpl::Vshard
+}
+
 impl Distribution {
     /// For a sharded distribution returns name of tier which stores this table's data.
     ///
@@ -274,10 +280,18 @@ impl Distribution {
     pub fn tier_name(&self) -> Option<&str> {
         match self {
             Self::ShardedImplicitly { tier, .. } => Some(tier),
-            Self::ShardedByField { field, tier } => Some(tier),
+            Self::ShardedByField { tier, .. } => Some(tier),
             Self::Global => None,
         }
     }
+
+    // pub fn sharding_impl(&self) -> Option<&ShardingImpl> {
+    //     match self {
+    //         Self::ShardedImplicitly { sharding_impl, .. } => Some(sharding_impl),
+    //         Self::ShardedByField { sharding_impl, .. } => Some(sharding_impl),
+    //         Self::Global => None,
+    //     }
+    // }
 }
 
 ::tarantool::define_str_enum! {
@@ -289,6 +303,101 @@ impl Distribution {
         Murmur3 = "murmur3",
         Xxhash = "xxhash",
         Md5 = "md5",
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// ShardingImpl
+////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShardingImpl {
+    Vshard,
+    #[default]
+    PicoBucket,
+    Unknown(SmolStr),
+}
+
+impl ShardingImpl {
+    pub fn as_str(&self) -> &str {
+        match self {
+            ShardingImpl::Vshard => "vshard",
+            ShardingImpl::PicoBucket => "pico_bucket",
+            ShardingImpl::Unknown(s) => &s,
+        }
+    }
+}
+
+impl From<ShardingImpl> for SmolStr {
+    fn from(state: ShardingImpl) -> Self {
+        match state {
+            ShardingImpl::Vshard => SmolStr::new_static("vshard"),
+            ShardingImpl::PicoBucket => SmolStr::new_static("pico_bucket"),
+            ShardingImpl::Unknown(s) => s,
+        }
+    }
+}
+
+impl std::str::FromStr for ShardingImpl {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let res = match s {
+            "vshard" => Self::Vshard,
+            "pico_bucket" => Self::PicoBucket,
+            unknown => Self::Unknown(unknown.into()),
+        };
+        Ok(res)
+    }
+}
+
+impl serde::Serialize for ShardingImpl {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ShardingImpl {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(tarantool::define_str_enum::FromStrVisitor::<Self>::default())
+    }
+}
+
+impl<L> ::tarantool::tlua::LuaRead<L> for ShardingImpl
+where
+    L: ::tarantool::tlua::AsLua,
+{
+    fn lua_read_at_position(
+        lua: L,
+        index: std::num::NonZeroI32,
+    ) -> ::tarantool::tlua::ReadResult<Self, L> {
+        let string_in_lua = ::tarantool::tlua::StringInLua::lua_read_at_position(lua, index)?;
+        Ok(string_in_lua.parse().expect("infallible"))
+    }
+}
+
+impl msgpack::Encode for ShardingImpl {
+    fn encode(
+        &self,
+        w: &mut impl std::io::Write,
+        context: &msgpack::Context,
+    ) -> Result<(), msgpack::EncodeError> {
+        self.as_str().encode(w, context)
+    }
+}
+
+impl<'de> msgpack::Decode<'de> for ShardingImpl {
+    fn decode(r: &mut &'de [u8], context: &msgpack::Context) -> Result<Self, msgpack::DecodeError> {
+        let s: &str = msgpack::Decode::decode(r, context)?;
+        Ok(s.parse().expect("infallible"))
     }
 }
 
@@ -705,7 +814,7 @@ impl ServiceRouteItem {
             plugin_name: "plugin".to_string(),
             plugin_version: "version".to_string(),
             service_name: "service".to_string(),
-            instance_name: InstanceName("i1".to_string()),
+            instance_name: InstanceName::from("i1"),
             poison: false,
         }
     }

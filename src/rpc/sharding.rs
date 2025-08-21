@@ -2,7 +2,7 @@ use crate::config::PicodataConfig;
 use crate::governor::plan::get_first_ready_replicaset_in_tier;
 use crate::sharding::copy_buckets_receiver_side;
 use crate::sharding::wait_for_bucket_distribution_version;
-use crate::storage::snapshot::SpaceDump;
+use crate::sharding::TableData;
 use crate::storage::space_by_name;
 use crate::storage::ToEntryIter;
 use crate::storage::TABLE_ID_BUCKET;
@@ -341,12 +341,19 @@ crate::define_rpc_request! {
     fn proc_copy_buckets(req: CopyBucketsRequest) -> Result<CopyBucketsResponse> {
         let node = node::global()?;
 
+        // TODO: check request came from current replicaset master, but how do
+        // we do that? Could check _pico_replicaset.current_config_version, but
+        // doesn't just update when we change master but also when we add new
+        // replicas. So should we also keep track of _pico_replicaset.term?
+
         let topology_ref = node.topology_cache.get();
         let this_replicaset = topology_ref.this_replicaset();
         if this_replicaset.name != req.replicaset_name {
             tlog!(Error, "request for replicaset {} arrived to replicaset {}", this_replicaset.name, req.replicaset_name);
             return Err(Error::other(format!("request for replicaset {} arrived to replicaset {}", this_replicaset.name, req.replicaset_name)));
         }
+        // Must be dropped before yielding
+        drop(topology_ref);
 
         copy_buckets_receiver_side(&req.table_dumps, req.target_bucket_distribution_version, req.timeout)?;
 
@@ -357,7 +364,7 @@ crate::define_rpc_request! {
         pub target_bucket_distribution_version: u64,
         /// Just for sanity checking
         pub replicaset_name: SmolStr,
-        pub table_dumps: Vec<SpaceDump>,
+        pub table_dumps: Vec<TableData>,
         pub timeout: Duration,
     }
 
