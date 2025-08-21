@@ -163,9 +163,9 @@ pub fn system_table_definitions() -> Vec<(TableDef, Vec<IndexDef>)> {
         };
     }
 
-    use crate::catalog::buckets::Buckets;
     use crate::catalog::governor_queue::GovernorQueue;
     use crate::catalog::user_audit_policy::PicoUserAuditPolicy;
+    use crate::catalog::pico_bucket::PicoBucket;
     use crate::storage::*;
     push_definitions!(
         result,
@@ -187,7 +187,7 @@ pub fn system_table_definitions() -> Vec<(TableDef, Vec<IndexDef>)> {
         DbConfig,
         GovernorQueue,
         PicoUserAuditPolicy
-        Buckets,
+        PicoBucket,
     );
 
     // TODO: there's also "_raft_log" & "_raft_state" spaces, but we don't treat

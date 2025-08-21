@@ -1,12 +1,12 @@
 // FIXME: remove this
 #![allow(unused_imports)]
 use crate::cas;
-use crate::catalog::buckets::index_of_bucket_id_column;
-use crate::catalog::buckets::BucketRecord;
-use crate::catalog::buckets::BucketState;
-use crate::catalog::buckets::Buckets;
-use crate::catalog::buckets::BUCKET_ID_MIN;
-use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
+use crate::catalog::pico_bucket::index_of_bucket_id_column;
+use crate::catalog::pico_bucket::BucketRecord;
+use crate::catalog::pico_bucket::BucketState;
+use crate::catalog::pico_bucket::PicoBucket;
+use crate::catalog::pico_bucket::BUCKET_ID_MIN;
+use crate::catalog::pico_bucket::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::column_name;
 use crate::error_code::ErrorCode;
 use crate::error_or_panic;
@@ -317,7 +317,7 @@ impl BucketRanges {
             donor_range.make_vacant();
             vacancy_index = donor_index;
             changes.push(Dml::delete(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &donor_range.primary_key(),
                 ADMIN_ID,
             )?);
@@ -328,7 +328,7 @@ impl BucketRanges {
 
             if left {
                 changes.push(Dml::delete(
-                    Buckets::TABLE_ID,
+                    PicoBucket::TABLE_ID,
                     &donor_range.primary_key(),
                     ADMIN_ID,
                 )?);
@@ -336,7 +336,7 @@ impl BucketRanges {
                 // The non vacant range is shifted
                 donor_range.bucket_id_start += size;
                 // Can't use update to change primary key
-                changes.push(Dml::insert(Buckets::TABLE_ID, donor_range, ADMIN_ID)?);
+                changes.push(Dml::insert(PicoBucket::TABLE_ID, donor_range, ADMIN_ID)?);
 
                 // This donor_range is now vacant
                 vacancy_index = donor_index;
@@ -345,7 +345,7 @@ impl BucketRanges {
             } else {
                 donor_range.bucket_id_end -= size;
                 changes.push(Dml::update(
-                    Buckets::TABLE_ID,
+                    PicoBucket::TABLE_ID,
                     &donor_range.primary_key(),
                     update_ops().into_assign(
                         column_name!(BucketRecord, bucket_id_end),
@@ -389,7 +389,7 @@ impl BucketRanges {
 
         if size == donor_range.count() {
             changes.push(Dml::delete(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &donor_range.primary_key(),
                 ADMIN_ID,
             )?);
@@ -402,7 +402,7 @@ impl BucketRanges {
         if donor_index < vacancy_index {
             donor_range.bucket_id_end -= size;
             changes.push(Dml::update(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &donor_range.primary_key(),
                 update_ops().into_assign(
                     column_name!(BucketRecord, bucket_id_end),
@@ -415,14 +415,14 @@ impl BucketRanges {
         } else {
             // Can't use `update` to change primary key
             changes.push(Dml::delete(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &donor_range.primary_key(),
                 ADMIN_ID,
             )?);
 
             donor_range.bucket_id_start += size;
 
-            changes.push(Dml::insert(Buckets::TABLE_ID, donor_range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, donor_range, ADMIN_ID)?);
 
             self.inner[vacancy_index].bucket_id_end += size;
         }
@@ -459,7 +459,7 @@ impl BucketRanges {
         if occupant_index < vacancy_index {
             occupant_range.bucket_id_end += size;
             changes.push(Dml::update(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &occupant_range.primary_key(),
                 update_ops().into_assign(
                     column_name!(BucketRecord, bucket_id_end),
@@ -470,14 +470,14 @@ impl BucketRanges {
         } else {
             // Can't use `update` to change primary key
             changes.push(Dml::delete(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &occupant_range.primary_key(),
                 ADMIN_ID,
             )?);
 
             occupant_range.bucket_id_start -= size;
 
-            changes.push(Dml::insert(Buckets::TABLE_ID, occupant_range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, occupant_range, ADMIN_ID)?);
         }
 
         let vacant_range = &mut self.inner[vacancy_index];
@@ -532,7 +532,7 @@ impl BucketRanges {
             range.state = BucketState::Copying;
             range.target_replicaset_name = Some(target_replicaset_name);
 
-            changes.push(Dml::insert(Buckets::TABLE_ID, range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, range, ADMIN_ID)?);
         } else if left {
             let mut new_vacant_range = range.clone();
             new_vacant_range.bucket_id_start += size;
@@ -542,7 +542,7 @@ impl BucketRanges {
             range.target_replicaset_name = Some(target_replicaset_name);
             range.bucket_id_end -= vacant_range_size - size;
 
-            changes.push(Dml::insert(Buckets::TABLE_ID, range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, range, ADMIN_ID)?);
 
             // Insert a new smaller vacant range after this one
             self.inner.insert(next_index, new_vacant_range);
@@ -556,7 +556,7 @@ impl BucketRanges {
             range.target_replicaset_name = Some(target_replicaset_name);
             range.bucket_id_start += vacant_range_size - size;
 
-            changes.push(Dml::insert(Buckets::TABLE_ID, &range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, &range, ADMIN_ID)?);
 
             // Insert the new occupied range after the vacant one
             self.inner.insert(next_index, range);
@@ -612,7 +612,7 @@ impl BucketRanges {
 
             let prefix_end = bucket_id_start - 1;
             changes.push(Dml::update(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &prefix_range.primary_key(),
                 update_ops().into_assign(column_name!(BucketRecord, bucket_id_end), prefix_end)?,
                 ADMIN_ID,
@@ -631,7 +631,7 @@ impl BucketRanges {
             if bucket_id_end < new_range.bucket_id_end {
                 new_range.bucket_id_end = bucket_id_end;
             }
-            changes.push(Dml::insert(Buckets::TABLE_ID, &new_range, ADMIN_ID)?);
+            changes.push(Dml::insert(PicoBucket::TABLE_ID, &new_range, ADMIN_ID)?);
             self.inner.insert(index + 1, new_range);
             postfix_index = index + 2;
         } else {
@@ -670,7 +670,7 @@ impl BucketRanges {
             new_range.state = BucketState::Active;
 
             changes.push(Dml::update(
-                Buckets::TABLE_ID,
+                PicoBucket::TABLE_ID,
                 &new_range.primary_key(),
                 update_ops,
                 ADMIN_ID,
@@ -684,7 +684,7 @@ impl BucketRanges {
         // Insert a new postfix sub-range after the transferred one
 
         postfix_range.bucket_id_start = bucket_id_end + 1;
-        changes.push(Dml::insert(Buckets::TABLE_ID, &postfix_range, ADMIN_ID)?);
+        changes.push(Dml::insert(PicoBucket::TABLE_ID, &postfix_range, ADMIN_ID)?);
 
         self.inner.insert(postfix_index, postfix_range);
 

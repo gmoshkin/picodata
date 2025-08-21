@@ -3,10 +3,10 @@ use super::queue::handle_governor_queue;
 use super::sharding::{handle_sharding, handle_sharding_bootstrap};
 use super::GovernorBackoffManager;
 use crate::cas;
-use crate::catalog::buckets::BucketRecord;
-use crate::catalog::buckets::BucketState;
-use crate::catalog::buckets::Buckets;
 use crate::catalog::governor_queue::GovernorOperationDef;
+use crate::catalog::pico_bucket::BucketRecord;
+use crate::catalog::pico_bucket::BucketState;
+use crate::catalog::pico_bucket::PicoBucket;
 use crate::column_name;
 use crate::has_states;
 use crate::instance::state::{State, StateVariant};
@@ -1657,7 +1657,7 @@ pub fn get_bucket_distribution_changes(
             let ranges = vec![
                 // Operation should fail if we or someone else has already requested
                 // a change to this tier's bucket distribution
-                cas::Range::new(Buckets::TABLE_ID).eq([&info.tier_name]),
+                cas::Range::new(PicoBucket::TABLE_ID).eq([&info.tier_name]),
             ];
             let predicate = cas::Predicate::new(applied, ranges);
             let op = Op::single_dml_or_batch(dmls);
@@ -1740,7 +1740,7 @@ pub fn get_bucket_distribution_changes_for_tier(
         debug_assert_eq!(info.ranges.len(), 0);
 
         let dmls = make_initial_distribution(
-            crate::catalog::buckets::BUCKET_ID_MIN,
+            crate::catalog::pico_bucket::BUCKET_ID_MIN,
             info.total_count,
             &need_more_buckets,
             info.tier_name.clone(),
@@ -1756,7 +1756,7 @@ pub fn get_bucket_distribution_changes_for_tier(
     let dmls = make_distribution_changes(
         topology_ref,
         info.ranges.clone(),
-        crate::catalog::buckets::BUCKET_ID_MIN,
+        crate::catalog::pico_bucket::BUCKET_ID_MIN,
         info.total_count,
         have_extra_buckets,
         need_more_buckets,
@@ -1788,7 +1788,7 @@ fn make_initial_distribution(
             target_replicaset_name: None,
         };
 
-        dmls.push(Dml::insert(Buckets::TABLE_ID, &new_record, ADMIN_ID)?);
+        dmls.push(Dml::insert(PicoBucket::TABLE_ID, &new_record, ADMIN_ID)?);
         ranges.insert(new_record);
 
         curr_start = bucket_id_end + 1;

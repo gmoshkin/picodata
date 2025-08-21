@@ -1,5 +1,5 @@
 #![allow(unused_parens)]
-use crate::catalog::buckets::BucketRecord;
+use crate::catalog::pico_bucket::BucketRecord;
 use crate::instance::Instance;
 use crate::instance::State;
 use crate::replicaset::Replicaset;
@@ -459,7 +459,7 @@ impl TopologyCacheMutable {
         // _pico_bucket
         //
 
-        let items = storage.buckets.iter()?;
+        let items = storage.pico_bucket.iter()?;
         for item in items {
             buckets.handle_distribution_change(None, Some(item));
         }

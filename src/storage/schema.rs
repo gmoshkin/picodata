@@ -1,7 +1,7 @@
-use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
-use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::cli::run::PICODATA_COOKIE;
 use crate::config::InstanceConfig;
+use crate::catalog::pico_bucket::DEFAULT_BUCKET_ID_COLUMN_NAME;
+use crate::catalog::pico_bucket::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::schema::{fields_to_format, Distribution, PrivilegeType, SchemaObjectType};
 use crate::schema::{IndexDef, IndexOption};
 use crate::schema::{PrivilegeDef, RoutineDef, UserDef};

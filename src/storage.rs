@@ -14,7 +14,7 @@ use tarantool::tlua;
 use tarantool::tuple::{DecodeOwned, KeyDef, ToTupleBuffer};
 use tarantool::tuple::{RawBytes, Tuple};
 
-use crate::catalog::buckets::Buckets;
+use crate::catalog::pico_bucket::PicoBucket;
 use crate::catalog::governor_queue::GovernorQueue;
 use crate::catalog::user_audit_policy::PicoUserAuditPolicy;
 use crate::config::{self, AlterSystemParameters};
@@ -185,7 +185,7 @@ pub struct Catalog {
     pub db_config: DbConfig,
     pub governor_queue: GovernorQueue,
     pub users_audit_policies: PicoUserAuditPolicy,
-    pub buckets: Buckets,
+    pub pico_bucket: PicoBucket,
 }
 
 /// Id of system table `_bucket`. Note that we don't add in to `Clusterwide`
@@ -228,7 +228,7 @@ impl Catalog {
             db_config: DbConfig::new()?,
             governor_queue: GovernorQueue::new()?,
             users_audit_policies: PicoUserAuditPolicy::new()?,
-            buckets: Buckets::new()?,
+            pico_bucket: PicoBucket::new()?,
             snapshot_cache: Default::default(),
             login_attempts: Default::default(),
         })
@@ -254,7 +254,7 @@ impl Catalog {
             DbConfig::TABLE_ID => Some(DbConfig::TABLE_NAME),
             GovernorQueue::TABLE_ID => Some(GovernorQueue::TABLE_NAME),
             PicoUserAuditPolicy::TABLE_ID => Some(PicoUserAuditPolicy::TABLE_NAME),
-            Buckets::TABLE_ID => Some(Buckets::TABLE_NAME),
+            PicoBucket::TABLE_ID => Some(PicoBucket::TABLE_NAME),
             _ => None,
         }
     }

@@ -8,10 +8,10 @@
 use crate::access_control::user_by_id;
 use crate::access_control::UserMetadata;
 use crate::catalog;
-use crate::catalog::buckets::index_of_bucket_id_column;
-use crate::catalog::buckets::Buckets;
-use crate::catalog::buckets::DEFAULT_BUCKET_ID_COLUMN_NAME;
-use crate::catalog::buckets::SHARDED_TABLE_BUCKET_ID_INDEX;
+use crate::catalog::pico_bucket::index_of_bucket_id_column;
+use crate::catalog::pico_bucket::PicoBucket;
+use crate::catalog::pico_bucket::DEFAULT_BUCKET_ID_COLUMN_NAME;
+use crate::catalog::pico_bucket::SHARDED_TABLE_BUCKET_ID_INDEX;
 use crate::catalog::governor_queue::GovernorOpStatus;
 use crate::config::apply_parameter;
 use crate::config::PicodataConfig;
@@ -1003,7 +1003,7 @@ impl NodeImpl {
             | storage::Instances::TABLE_ID
             | storage::Replicasets::TABLE_ID
             | storage::Tiers::TABLE_ID
-            | Buckets::TABLE_ID
+            | PicoBucket::TABLE_ID
             | storage::ServiceRouteTable::TABLE_ID) => {
                 let s = space_by_id(s).expect("system space must exist");
                 match &op {
@@ -1100,7 +1100,7 @@ impl NodeImpl {
                 }));
             }
 
-            Buckets::TABLE_ID => {
+            PicoBucket::TABLE_ID => {
                 let old = old
                     .as_ref()
                     .map(|x| x.decode().expect("schema upgrade not supported yet"));

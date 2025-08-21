@@ -234,17 +234,17 @@ impl<'de> serde::Deserialize<'de> for BucketState {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Buckets
+// PicoBucket
 ////////////////////////////////////////////////////////////////////////////////
 
 /// A struct for accessing `_pico_bucket` system table contents.
 #[derive(Debug, Clone)]
-pub struct Buckets {
+pub struct PicoBucket {
     pub space: Space,
     pub index_primary: Index,
 }
 
-impl SystemTable for Buckets {
+impl SystemTable for PicoBucket {
     const TABLE_NAME: &'static str = "_pico_bucket";
     const TABLE_ID: SpaceId = 533;
 
@@ -271,7 +271,7 @@ impl SystemTable for Buckets {
     }
 }
 
-impl Buckets {
+impl PicoBucket {
     pub fn new() -> tarantool::Result<Self> {
         let space = Space::builder(Self::TABLE_NAME)
             .id(Self::TABLE_ID)
@@ -295,7 +295,7 @@ impl Buckets {
     }
 }
 
-impl ToEntryIter<MP_SERDE> for Buckets {
+impl ToEntryIter<MP_SERDE> for PicoBucket {
     type Entry = BucketRecord;
 
     #[inline(always)]
