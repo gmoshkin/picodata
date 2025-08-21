@@ -1788,7 +1788,7 @@ fn make_initial_distribution(
             target_replicaset_name: None,
         };
 
-        dmls.push(Dml::insert(PicoBucket::TABLE_ID, &new_record, ADMIN_ID)?);
+        dmls.push(PicoBucket::dml_insert(&new_record));
         ranges.insert(new_record);
 
         curr_start = bucket_id_end + 1;

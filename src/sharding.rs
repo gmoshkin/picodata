@@ -316,27 +316,19 @@ impl BucketRanges {
             // The whole range is now vacant
             donor_range.make_vacant();
             vacancy_index = donor_index;
-            changes.push(Dml::delete(
-                PicoBucket::TABLE_ID,
-                &donor_range.primary_key(),
-                ADMIN_ID,
-            )?);
+            changes.push(PicoBucket::dml_delete(&donor_range.primary_key()));
         } else {
             // Split the range
             let mut vacant_range = donor_range.clone();
             vacant_range.make_vacant();
 
             if left {
-                changes.push(Dml::delete(
-                    PicoBucket::TABLE_ID,
-                    &donor_range.primary_key(),
-                    ADMIN_ID,
-                )?);
+                changes.push(PicoBucket::dml_delete(&donor_range.primary_key()));
 
                 // The non vacant range is shifted
                 donor_range.bucket_id_start += size;
                 // Can't use update to change primary key
-                changes.push(Dml::insert(PicoBucket::TABLE_ID, donor_range, ADMIN_ID)?);
+                changes.push(PicoBucket::dml_insert(donor_range));
 
                 // This donor_range is now vacant
                 vacancy_index = donor_index;
@@ -344,15 +336,13 @@ impl BucketRanges {
                 self.inner.insert(vacancy_index, vacant_range);
             } else {
                 donor_range.bucket_id_end -= size;
-                changes.push(Dml::update(
-                    PicoBucket::TABLE_ID,
+                changes.push(PicoBucket::dml_update(
                     &donor_range.primary_key(),
                     update_ops().into_assign(
                         column_name!(BucketRecord, bucket_id_end),
                         donor_range.bucket_id_end,
                     )?,
-                    ADMIN_ID,
-                )?);
+                ));
 
                 // Insert the vacant range after this one
                 vacancy_index = donor_index + 1;
@@ -388,11 +378,7 @@ impl BucketRanges {
         }
 
         if size == donor_range.count() {
-            changes.push(Dml::delete(
-                PicoBucket::TABLE_ID,
-                &donor_range.primary_key(),
-                ADMIN_ID,
-            )?);
+            changes.push(PicoBucket::dml_delete(&donor_range.primary_key()));
 
             self.inner.remove(donor_index);
             // If previous range was removed the index shifted
@@ -401,28 +387,22 @@ impl BucketRanges {
 
         if donor_index < vacancy_index {
             donor_range.bucket_id_end -= size;
-            changes.push(Dml::update(
-                PicoBucket::TABLE_ID,
+            changes.push(PicoBucket::dml_update(
                 &donor_range.primary_key(),
                 update_ops().into_assign(
                     column_name!(BucketRecord, bucket_id_end),
                     donor_range.bucket_id_end,
                 )?,
-                ADMIN_ID,
-            )?);
+            ));
 
             self.inner[vacancy_index].bucket_id_start -= size;
         } else {
             // Can't use `update` to change primary key
-            changes.push(Dml::delete(
-                PicoBucket::TABLE_ID,
-                &donor_range.primary_key(),
-                ADMIN_ID,
-            )?);
+            changes.push(PicoBucket::dml_delete(&donor_range.primary_key()));
 
             donor_range.bucket_id_start += size;
 
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, donor_range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(donor_range));
 
             self.inner[vacancy_index].bucket_id_end += size;
         }
@@ -458,26 +438,20 @@ impl BucketRanges {
         // Extend the matched range
         if occupant_index < vacancy_index {
             occupant_range.bucket_id_end += size;
-            changes.push(Dml::update(
-                PicoBucket::TABLE_ID,
+            changes.push(PicoBucket::dml_update(
                 &occupant_range.primary_key(),
                 update_ops().into_assign(
                     column_name!(BucketRecord, bucket_id_end),
                     occupant_range.bucket_id_end,
                 )?,
-                ADMIN_ID,
-            )?);
+            ));
         } else {
             // Can't use `update` to change primary key
-            changes.push(Dml::delete(
-                PicoBucket::TABLE_ID,
-                &occupant_range.primary_key(),
-                ADMIN_ID,
-            )?);
+            changes.push(PicoBucket::dml_delete(&occupant_range.primary_key()));
 
             occupant_range.bucket_id_start -= size;
 
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, occupant_range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(occupant_range));
         }
 
         let vacant_range = &mut self.inner[vacancy_index];
@@ -532,7 +506,7 @@ impl BucketRanges {
             range.state = BucketState::Copying;
             range.target_replicaset_name = Some(target_replicaset_name);
 
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(range));
         } else if left {
             let mut new_vacant_range = range.clone();
             new_vacant_range.bucket_id_start += size;
@@ -542,7 +516,7 @@ impl BucketRanges {
             range.target_replicaset_name = Some(target_replicaset_name);
             range.bucket_id_end -= vacant_range_size - size;
 
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(range));
 
             // Insert a new smaller vacant range after this one
             self.inner.insert(next_index, new_vacant_range);
@@ -556,7 +530,7 @@ impl BucketRanges {
             range.target_replicaset_name = Some(target_replicaset_name);
             range.bucket_id_start += vacant_range_size - size;
 
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, &range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(&range));
 
             // Insert the new occupied range after the vacant one
             self.inner.insert(next_index, range);
@@ -611,12 +585,10 @@ impl BucketRanges {
             let prefix_range = range;
 
             let prefix_end = bucket_id_start - 1;
-            changes.push(Dml::update(
-                PicoBucket::TABLE_ID,
+            changes.push(PicoBucket::dml_update(
                 &prefix_range.primary_key(),
                 update_ops().into_assign(column_name!(BucketRecord, bucket_id_end), prefix_end)?,
-                ADMIN_ID,
-            )?);
+            ));
             prefix_range.bucket_id_end = prefix_end;
 
             new_range.bucket_id_start = bucket_id_start;
@@ -631,7 +603,7 @@ impl BucketRanges {
             if bucket_id_end < new_range.bucket_id_end {
                 new_range.bucket_id_end = bucket_id_end;
             }
-            changes.push(Dml::insert(PicoBucket::TABLE_ID, &new_range, ADMIN_ID)?);
+            changes.push(PicoBucket::dml_insert(&new_range));
             self.inner.insert(index + 1, new_range);
             postfix_index = index + 2;
         } else {
@@ -669,12 +641,7 @@ impl BucketRanges {
             }
             new_range.state = BucketState::Active;
 
-            changes.push(Dml::update(
-                PicoBucket::TABLE_ID,
-                &new_range.primary_key(),
-                update_ops,
-                ADMIN_ID,
-            )?);
+            changes.push(PicoBucket::dml_update(&new_range.primary_key(), update_ops));
         }
 
         let Some(mut postfix_range) = postfix_range else {
@@ -684,7 +651,7 @@ impl BucketRanges {
         // Insert a new postfix sub-range after the transferred one
 
         postfix_range.bucket_id_start = bucket_id_end + 1;
-        changes.push(Dml::insert(PicoBucket::TABLE_ID, &postfix_range, ADMIN_ID)?);
+        changes.push(PicoBucket::dml_insert(&postfix_range));
 
         self.inner.insert(postfix_index, postfix_range);
 
@@ -1138,15 +1105,13 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
     if ranges_to_copy.is_empty() && ranges_to_clear.is_empty() {
         // Bucket states are already up to date, just need to actualize the
         // distribution version
-        let dml = Dml::update(
-            Replicasets::TABLE_ID,
+        let dml = Replicasets::dml_update(
             &[my_replicaset_name],
             update_ops().into_assign(
                 column_name!(Replicaset, current_bucket_distribution_version),
                 target_bucket_distribution_version,
             )?,
-            ADMIN_ID,
-        )?;
+        );
 
         return Ok(ReshardingAction::ActualizeDistributionVersion(
             ActualizeDistributionVersion { version_bump: dml },
