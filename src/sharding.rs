@@ -1,5 +1,7 @@
 // FIXME: remove this
 #![allow(unused_imports)]
+use crate::util::BoxWritableGuard;
+use crate::tarantool::box_is_ro;
 use crate::cas;
 use crate::catalog::pico_bucket::index_of_bucket_id_column;
 use crate::catalog::pico_bucket::BucketRecord;
@@ -27,6 +29,7 @@ use crate::traft::op::Op;
 use crate::traft::RaftIndex;
 use crate::util::update_ops;
 use crate::util::NoYieldsRefCell;
+use crate::util::on_scope_exit;
 use crate::util::SortedVec;
 use crate::vshard::INDEX_NAME_BUCKET_ID;
 use crate::Result;
@@ -539,6 +542,48 @@ impl BucketRanges {
         Ok(next_index)
     }
 
+    /*
+
+    cases:
+
+    0. new_state == old_state => no change
+
+    1. [ old    ] => [ new    ]
+       [ new    ]     ~~~~~~~~
+       - update state & maybe replicaset_name
+
+    2. [same][old      ] => [ new     ][post]
+             [new]                -----------
+                             ~~~~~~~~~  ++++
+
+        - update `left` (same) -> `new`
+        - delete `old` range
+        - insert `post`
+
+    3. [other][ old     ] => [other][new][post]
+              [new]                  ~~~  ++++
+        - update `old` -> `new`
+        - insert `post`
+
+    4. [ old    ][same] => [old][ new     ]
+            [new]                    ------
+                            ~~~  +++++++++
+        - update `old`
+        - delete `right` (same)
+        - insert `new`
+
+    5. [old     ][other] => [old][new][other]
+            [new]            ~~~  +++
+        - update `old`
+        - insert `new`
+
+    6. [     old      ] => [old][new][post]
+            [new]           ~~~  +++  ++++
+        - update `old`
+        - insert `new`
+        - insert `post`
+
+     */
     pub fn change_range_state(
         &mut self,
         bucket_id_start: u64,
@@ -553,7 +598,14 @@ impl BucketRanges {
         let index = self
             .lookup(bucket_id_start)
             .expect("should always be called with correct arguments");
+
         let range = &mut self.inner[index];
+        if range.state == new_state {
+            // XXX: maybe remove this assert
+            debug_assert_ne!(range.state, new_state);
+            return Ok(());
+        }
+
         debug_assert!(
             range.bucket_id_start <= bucket_id_start,
             "{range} {bucket_id_start}"
@@ -578,6 +630,7 @@ impl BucketRanges {
         }
         let postfix_index;
 
+        // TODO:  look at this ugly ass code!!!! Major refactoring needed!!!
         if range.bucket_id_start < bucket_id_start {
             // New sub-range is not the old range's prefix, update the old record
             // with new bucket_id_end and insert a new transferred sub-range.
@@ -862,6 +915,8 @@ impl ReshardingLoop {
                 break;
             }
 
+            debug_assert!(box_is_ro());
+
             _ = self
                 .actual_status
                 .clone()
@@ -935,16 +990,12 @@ async fn resharding_loop(
         return Ok(());
     }
 
+    debug_assert!(box_is_ro());
+
     // TODO: check if we're still the replicaset master
 
     // TODO take storage_ref or whatever vshard uses to mark the current storage as
     // being not availabe for writes.
-    // Also it would be cool to just set the master as readonly, write? Because
-    // we don't need to write anything here. Except that we can't do that
-    // because there may be some rebalancing to this replicaset.... It would be
-    // great if we could just box.cfg { readonly = true } but have a way to
-    // override this for given writes.... Can you change box.cfg.readonly within
-    // a transaction??? Should try!!!
 
     debug_assert_eq!(want_status, ReshardingStatus::Resharding);
 
@@ -1065,6 +1116,7 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
     let current_bucket_distribution_version = topology_ref
         .this_replicaset()
         .current_bucket_distribution_version;
+    let target_config_version = topology_ref.this_replicaset().target_config_version;
 
     //
     // check if bucket distribution version
@@ -1107,10 +1159,15 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
         // distribution version
         let dml = Replicasets::dml_update(
             &[my_replicaset_name],
-            update_ops().into_assign(
-                column_name!(Replicaset, current_bucket_distribution_version),
-                target_bucket_distribution_version,
-            )?,
+            update_ops()
+                .into_assign(
+                    column_name!(Replicaset, current_bucket_distribution_version),
+                    target_bucket_distribution_version,
+                )?
+                .into_assign(
+                    column_name!(Replicaset, target_config_version),
+                    target_config_version + 1,
+                )?,
         );
 
         return Ok(ReshardingAction::ActualizeDistributionVersion(
@@ -1674,11 +1731,19 @@ pub async fn send_buckets_data_via_rpc(
     Ok(())
 }
 
-pub fn remove_buckets_data(tables_keys: &[TableKeys]) -> Result<()> {
+fn remove_buckets_data(tables_keys: &[TableKeys]) -> Result<()> {
     let mut tuples_count = 0;
     let mut tables_count = 0;
     let t0 = std::time::Instant::now();
     transaction(|| -> Result<_> {
+        // Make instance temporarily writable. This is needed because master
+        // becomes read-only while resharding is in progress. During this period
+        // we only allow writes made as part of the resharding.
+        //
+        // NOTE This is safe because we can't yield inside transactions and this
+        // guard ensures that read-onlyness is restored in case of early exits.
+        let guard = BoxWritableGuard::new()?;
+
         for table_keys in tables_keys {
             tables_count += 1;
 
@@ -1698,6 +1763,8 @@ pub fn remove_buckets_data(tables_keys: &[TableKeys]) -> Result<()> {
                 }
             }
         }
+
+        guard.reset()?;
 
         Ok(())
     })?;
@@ -1729,7 +1796,14 @@ pub fn copy_buckets_receiver_side(
     let mut tables_count = 0;
     let t0 = std::time::Instant::now();
     transaction(|| -> Result<_> {
-        // TODO Check if we can box.cfg { readonly = true } defer { box.cfg{ readonly = false } in here!!!
+        // Make instance temporarily writable. This is needed because master
+        // becomes read-only while resharding is in progress. During this period
+        // we only allow writes made as part of the resharding.
+        //
+        // NOTE This is safe because we can't yield inside transactions and this
+        // guard ensures that read-onlyness is restored in case of early exits.
+        let guard = BoxWritableGuard::new()?;
+
         for table_data in tables_data {
             tables_count += 1;
 
@@ -1749,6 +1823,8 @@ pub fn copy_buckets_receiver_side(
                 }
             }
         }
+
+        guard.reset()?;
 
         Ok(())
     })?;

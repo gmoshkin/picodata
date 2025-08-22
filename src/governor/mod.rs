@@ -775,6 +775,8 @@ impl Loop {
                         } else {
                             tlog!(Info, "bucket rebalancing is still in progress");
                         }
+
+                        // TODO: actualize _pico_tier.current_bucket_distribution_version
                     }
                 }
             }

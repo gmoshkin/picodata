@@ -670,6 +670,46 @@ where
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// BoxWritableGuard
+////////////////////////////////////////////////////////////////////////////////
+
+/// A helper struct which allows to make the current instance writable for a
+/// period of time and then automatically makes it read-only when the guard is
+/// dropped.
+pub struct BoxWritableGuard {
+    need_reset: Cell<bool>,
+}
+
+impl BoxWritableGuard {
+    #[inline]
+    pub fn new() -> crate::traft::Result<Self> {
+        let is_read_only = crate::tarantool::box_is_ro();
+        if is_read_only {
+            crate::tarantool::set_cfg_field("read_only", false)?;
+        }
+        Ok(Self { need_reset: Cell::new(is_read_only) })
+    }
+
+    #[inline]
+    pub fn reset(&self) -> crate::traft::Result<()> {
+        if self.need_reset.get() {
+            crate::tarantool::set_cfg_field("read_only", true)?;
+        }
+        self.need_reset.set(false);
+        Ok(())
+    }
+}
+
+impl Drop for BoxWritableGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Err(e) = self.reset() {
+            crate::tlog!(Error, "failed changing 'read_only' back to `true`: {e}");
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Lexer
 ////////////////////////////////////////////////////////////////////////////////
 

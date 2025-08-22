@@ -384,8 +384,8 @@ pub(super) fn action_plan<'i>(
     }
 
     ////////////////////////////////////////////////////////////////////////////
-    // bucket rebalancing
-    if let Some(targets) = get_bucket_rebalancing_requests(topology_ref)? {
+    // resharding
+    if let Some(targets) = get_resharding_requests(topology_ref)? {
         let rpc = rpc::sharding::ReshardingRequest {
             term,
             applied,
@@ -1991,40 +1991,34 @@ fn make_distribution_changes(
 
     // Bump bucket distribution versions
     for replicaset_name in &affected_replicasets {
-        let version = topology_ref
-            .replicaset_by_name(replicaset_name)?
-            .target_bucket_distribution_version;
+        let replicaset = topology_ref.replicaset_by_name(replicaset_name)?;
+        let v_distribution = replicaset.target_bucket_distribution_version;
+        let v_config = replicaset.target_config_version;
 
-        dmls.push(Dml::update(
-            storage::Replicasets::TABLE_ID,
+        dmls.push(storage::Replicasets::dml_update(
             &[replicaset_name],
-            update_ops().into_assign(
-                column_name!(Replicaset, target_bucket_distribution_version),
-                version + 1,
-            )?,
-            ADMIN_ID,
-        )?);
+            update_ops()
+                .into_assign(
+                    column_name!(Replicaset, target_bucket_distribution_version),
+                    v_distribution + 1,
+                )?
+                .into_assign(
+                    column_name!(Replicaset, target_config_version),
+                    v_config + 1,
+                )?,
+        ));
+
+        // TODO: bump _pico_tier.target_bucket_distribution_version
     }
 
     tlog!(Debug, "bucket ranges after: {ranges}");
 
-    /*
-         * That's completely wrong:
-    default_1_1 | 2025-08-12 23:37:42.796 [3300448] main/115/governor_loop V> bucket ranges before: [BucketRecord(default, 1..1500, active, default_1), BucketRecord(default, 1501..3000, active, default_2)]
-    default_1_1 | 2025-08-12 23:37:42.796 [3300448] main/115/governor_loop V> bucket ranges after: [BucketRecord(default, 1..1000, active, default_1), BucketRecord(default, 1001..2000, copying, default_1 -> default_3), BucketRecord(default, 2001..3000, active, default_2)]
-
-         */
-
     ranges.validate_finished_state(start, end)?;
-
-    // dmls.sort_by_key(|c| c.start());
 
     Ok(dmls)
 }
 
-fn get_bucket_rebalancing_requests(
-    topology_ref: &TopologyCacheRef,
-) -> Result<Option<Vec<InstanceName>>> {
+fn get_resharding_requests(topology_ref: &TopologyCacheRef) -> Result<Option<Vec<InstanceName>>> {
     let mut targets = vec![];
 
     for replicaset in topology_ref.all_replicasets() {
