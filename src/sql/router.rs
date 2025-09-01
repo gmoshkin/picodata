@@ -321,7 +321,34 @@ impl Router for RouterRuntime {
         buckets: &sql::executor::bucket::Buckets,
         port: &mut impl Port<'p>,
     ) -> Result<(), SbroadError> {
-        dispatch_impl(self, plan, top_id, buckets, port)
+
+        if let Some(bucket_ids) = buckets.filtered() {
+            let node = crate::traft::node::global().expect("who cares");
+
+            let tier_name = plan.get_ir_plan().tier.as_ref().expect("oh come on");
+            let topology_ref = node.topology_cache.get();
+            let info = topology_ref.buckets_info(tier_name).expect("bruh");
+            for bucket_id in bucket_ids {
+                if let Some(range) = info.ranges.lookup_range(bucket_id) {
+                    crate::tlog!(Info, "lookup_range({bucket_id}) -> {range}");
+                } else {
+                    crate::tlog!(Info, "lookup_range({bucket_id}) NOT FOUND!!!");
+                }
+            }
+        }
+
+        let res = dispatch_impl(self, plan, top_id, buckets, port);
+
+        if let Ok(any) = &res {
+            if let Some(tuple) = any.downcast_ref::<tarantool::tuple::Tuple>() {
+                crate::tlog!(Info, "dispatch_by_buckets({buckets:?}) -> {tuple:?}");
+            } else {
+                crate::tlog!(Info, "dispatch_by_buckets({buckets:?}) -> {any:?}");
+            }
+        } else {
+            crate::tlog!(Info, "dispatch_by_buckets({buckets:?}) -> {res:?}");
+        }
+        res
     }
 
     fn explain_format(&self, explain: SmolStr) -> Result<Box<dyn std::any::Any>, SbroadError> {

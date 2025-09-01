@@ -1110,6 +1110,7 @@ impl NodeImpl {
 
                 tlog!(Info, "update _pico_bucket: {old:?} -> {new:?}");
 
+                crate::vshard::update_bucket_record(old.as_ref(), new.as_ref());
                 self.topology_cache.update_bucket_record(old, new);
             }
 

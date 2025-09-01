@@ -1662,16 +1662,6 @@ fn postjoin(
 ) -> Result<(), Error> {
     tlog!(Info, "entering post-join phase");
 
-    let sys_func = ::tarantool::space::SystemSpace::Func.as_space();
-    let iter = sys_func.select(::tarantool::index::IteratorType::All, &())?;
-    let mut proc_names = vec![];
-    for tuple in iter {
-        let name: smol_str::SmolStr = tuple.field(2)?.unwrap();
-        proc_names.push(name);
-    }
-    proc_names.sort();
-    tlog!(Info, "all procs:\n{}", proc_names.join("\n"));
-
     config.validate_storage(&storage, &raft_storage)?;
 
     let current_tier_name = raft_storage

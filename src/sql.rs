@@ -2510,6 +2510,12 @@ pub unsafe extern "C" fn proc_sql_execute(
         }
     };
 
+    let query_type = &required.query_type;
+    crate::tlog!(
+        Info,
+        "proc_sql_execute({query_type:?}, args_len: {args_len})"
+    );
+
     let mut pcall = || -> Result<(), Error> {
         let mut required = RequiredData::try_from(args.required)?;
         let runtime = StorageRuntime::new();

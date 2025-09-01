@@ -687,7 +687,9 @@ impl BoxWritableGuard {
         if is_read_only {
             crate::tarantool::set_cfg_field("read_only", false)?;
         }
-        Ok(Self { need_reset: Cell::new(is_read_only) })
+        Ok(Self {
+            need_reset: Cell::new(is_read_only),
+        })
     }
 
     #[inline]

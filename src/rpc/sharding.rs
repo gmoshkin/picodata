@@ -1,7 +1,7 @@
 use crate::config::PicodataConfig;
 use crate::governor::plan::get_first_ready_replicaset_in_tier;
+use crate::sharding::bucket_check_state;
 use crate::sharding::copy_buckets_receiver_side;
-use crate::sharding::wait_for_bucket_distribution_version;
 use crate::sharding::TableData;
 use crate::storage::space_by_name;
 use crate::storage::ToEntryIter;
@@ -98,6 +98,29 @@ crate::define_rpc_request! {
                         return nil
                     end",
                 )?;
+                if current_sharding_param.is_none() {
+                    lua.exec(
+                        "vshard.storage.bucket_stat = function(bucket_id)
+                            local ok = pico.bucket_check_state(bucket_id, 'read')
+                            if not ok then
+                                return nil, box.error.last()
+                            end
+                            -- vshard doesn't actually care about the return value
+                            -- it only ever checks if there was an error
+                            -- implicit return nil, nil
+                        end
+
+                        vshard.storage.internal.set_bucket_check_state(function(bucket_id, mode)
+                            local ok = pico.bucket_check_state(bucket_id, mode)
+                            if not ok then
+                                return nil, box.error.last()
+                            end
+                            -- vshard doesn't actually care about the return value
+                            -- it only ever checks if there was an error
+                            -- implicit return nil, nil
+                        end)",
+                    )?;
+                }
                 if current_sharding_param.is_none() || current_sharding_param.unwrap() != config.sharding {
                     lua.exec_with(
                         "vshard = require('vshard')

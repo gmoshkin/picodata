@@ -603,6 +603,7 @@ cluster:
 
 
 def test_sharding_XXX(cluster: Cluster):
+    log.info('******************************** MARK ********************************')
     cluster.set_config_file(
         yaml="""
 cluster:
@@ -619,8 +620,12 @@ cluster:
     storage_1 = cluster.add_instance(tier="storage", wait_online=False)
     cluster.wait_online()
 
+    log.info('******************************** MARK ********************************')
+
     # create sharded table
     leader.sql("CREATE TABLE test (id INT PRIMARY KEY, name TEXT) DISTRIBUTED BY (id) IN TIER storage")
+
+    log.info('******************************** MARK ********************************')
 
     #
     # insert `batch_size` * `num_batches` into `test`
@@ -637,6 +642,8 @@ cluster:
         leader.sql(insert_sql, *values)
         del values
 
+    log.info('******************************** MARK ********************************')
+
     #
     # initial distribution
     #
@@ -649,20 +656,45 @@ cluster:
     space_size = storage_1.call("box.space.test:count")
     assert space_size == batch_size * num_batches
 
+    log.info('******************************** MARK ********************************')
+
     #
     # add new replicaset triggering the resharding
     #
     storage_2 = cluster.add_instance(tier="storage", wait_online=True)
 
-    buckets = leader.sql("SELECT * FROM _pico_bucket WHERE tier_name = 'storage'")
-    # assert buckets == [
-    #     ['storage', 1, 1500, 'active', 'storage_1', None],
-    #     ['storage', 1501, 3000, 'active', 'storage_2', None],
-    # ]
-    log.info(f"{buckets=}")
+    log.info('******************************** MARK ********************************')
+
+    bucket_counts = leader.sql("""
+        SELECT SUM(bucket_id_end - bucket_id_start + 1), current_replicaset_name, state
+            FROM _pico_bucket
+            WHERE tier_name = 'storage'
+            GROUP BY current_replicaset_name, state
+    """)
+    # All buckets are active (resharding is finished)
+    assert bucket_counts == [
+        [1500, 'storage_1', 'active'],
+        [1500, 'storage_2', 'active'],
+    ]
+
+    log.info('******************************** MARK ********************************')
 
     space_size = storage_1.call("box.space.test:count")
     assert 0 < space_size < batch_size * num_batches
 
     space_size = storage_2.call("box.space.test:count")
     assert 0 < space_size < batch_size * num_batches
+
+    log.info('******************************** MARK ********************************')
+
+    [[count]] = leader.sql("SELECT COUNT(*) FROM test")
+    assert count == batch_size * num_batches
+
+    log.info('******************************** MARK ********************************')
+
+    num_attempts = 10
+    for _ in range(num_attempts):
+        id_in = random.randint(0, batch_size * num_batches - 1)
+        [[id_out, bucket_id, name]] = leader.sql("SELECT id, bucket_id, name FROM test WHERE id = ?", id_in)
+        assert id_out == id_in
+        log.info(f"{id_out}, {bucket_id}, {name}")

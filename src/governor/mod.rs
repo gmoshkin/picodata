@@ -738,7 +738,7 @@ impl Loop {
             }
 
             Plan::Resharding(Resharding { targets, rpc }) => {
-                set_status!("bucket rebalancing");
+                set_status!("resharding buckets");
                 let mut all_done = false;
                 governor_substep! {
                     "resharding buckets"

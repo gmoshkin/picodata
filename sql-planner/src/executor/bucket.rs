@@ -89,6 +89,14 @@ impl Buckets {
         };
         Ok(buckets)
     }
+
+    pub fn filtered(&self) -> Option<impl Iterator<Item = u64> + use<'_>> {
+        let Self::Filtered(filtered) = self else {
+            return None;
+        };
+
+        Some(filtered.iter().copied())
+    }
 }
 
 impl<T> ExecutingQuery<'_, T>

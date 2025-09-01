@@ -69,6 +69,11 @@ impl BucketRecord {
         (&self.tier_name, self.bucket_id_start)
     }
 
+    #[inline(always)]
+    pub fn bucket_ids(&self) -> std::ops::RangeInclusive<u64> {
+        self.bucket_id_start..=self.bucket_id_end
+    }
+
     /// Mark this range as being vacant, i.e. not belonging to any replicaset.
     #[inline(always)]
     pub fn make_vacant(&mut self) {
@@ -89,6 +94,27 @@ impl BucketRecord {
     #[inline(always)]
     pub fn is_copied(&self) -> bool {
         matches!(self.state, BucketState::Copied)
+    }
+
+    #[inline]
+    pub fn can_read_on(&self, replicaset_name: &str) -> bool {
+        self.current_replicaset_name == replicaset_name
+            && matches!(
+                self.state,
+                BucketState::Active | BucketState::Copied | BucketState::Copying
+            )
+    }
+
+    #[inline]
+    pub fn can_write_on(&self, replicaset_name: &str) -> bool {
+        self.current_replicaset_name == replicaset_name && matches!(self.state, BucketState::Active)
+    }
+
+    #[inline]
+    pub fn is_transfering_to_or_from(&self, replicaset_name: &str) -> bool {
+        matches!(self.state, BucketState::Copying | BucketState::Copied)
+            && (self.current_replicaset_name == replicaset_name
+                || self.target_replicaset_name.as_deref() == Some(replicaset_name))
     }
 }
 

@@ -1,7 +1,5 @@
 // FIXME: remove this
 #![allow(unused_imports)]
-use crate::util::BoxWritableGuard;
-use crate::tarantool::box_is_ro;
 use crate::cas;
 use crate::catalog::pico_bucket::index_of_bucket_id_column;
 use crate::catalog::pico_bucket::BucketRecord;
@@ -18,7 +16,10 @@ use crate::rpc::sharding::proc_copy_buckets;
 use crate::schema::ADMIN_ID;
 use crate::storage::Replicasets;
 use crate::storage::SystemTable;
+use crate::storage::Tiers;
 use crate::storage::ToEntryIter;
+use crate::tarantool::box_is_ro;
+use crate::tier::Tier;
 use crate::tlog;
 use crate::topology_cache::TopologyCacheRef;
 use crate::traft::error::to_error_other;
@@ -27,9 +28,10 @@ use crate::traft::node;
 use crate::traft::op::Dml;
 use crate::traft::op::Op;
 use crate::traft::RaftIndex;
-use crate::util::update_ops;
-use crate::util::NoYieldsRefCell;
 use crate::util::on_scope_exit;
+use crate::util::update_ops;
+use crate::util::BoxWritableGuard;
+use crate::util::NoYieldsRefCell;
 use crate::util::SortedVec;
 use crate::vshard::INDEX_NAME_BUCKET_ID;
 use crate::Result;
@@ -55,6 +57,7 @@ use tarantool::space::SpaceId;
 use tarantool::space::SystemSpace;
 use tarantool::space::UpdateOps;
 use tarantool::time::Instant;
+use tarantool::tlua;
 use tarantool::transaction::transaction;
 use tarantool::tuple::RawBytes;
 use tarantool::tuple::TupleBuffer;
@@ -269,7 +272,7 @@ impl BucketRanges {
 
     /// Returns index of range which contains the given `bucket_id`.
     /// Returns `None` if `bucket_id` is less than the minimum bucket id.
-    pub fn lookup(&self, bucket_id: u64) -> Option<usize> {
+    pub fn lookup_index(&self, bucket_id: u64) -> Option<usize> {
         let res = self
             .inner
             .binary_search_by_key(&bucket_id, |r| r.bucket_id_start);
@@ -277,6 +280,12 @@ impl BucketRanges {
             Ok(found_at) => Some(found_at),
             Err(insert_at) => insert_at.checked_sub(1),
         }
+    }
+
+    #[inline(always)]
+    pub fn lookup_range(&self, bucket_id: u64) -> Option<&BucketRecord> {
+        let index = self.lookup_index(bucket_id)?;
+        self.inner.get(index)
     }
 
     #[inline(always)]
@@ -596,7 +605,7 @@ impl BucketRanges {
             "change_range_state({bucket_id_start}..{bucket_id_end}, {new_state:?})"
         );
         let index = self
-            .lookup(bucket_id_start)
+            .lookup_index(bucket_id_start)
             .expect("should always be called with correct arguments");
 
         let range = &mut self.inner[index];
@@ -884,7 +893,7 @@ impl ReshardingLoop {
                             .timeout(RESHARDING_LOOP_SHORT_RETRY)
                             .await;
                     } else {
-                        _ = requested_status_rx.changed().await;
+                        // TODO backoff
                     }
                 }
             })
@@ -983,9 +992,11 @@ async fn resharding_loop(
     actual_status: &mut watch::Sender<(ReshardingStatus, u64)>,
     state: &Rc<NoYieldsRefCell<ReshardingState>>,
 ) -> Result<()> {
+    let (curr_status, curr_version) = actual_status.get();
     let (want_status, next_version) = requested_status.get();
     tlog!(Debug, "requested status: {want_status:?} {next_version}");
-    if want_status == ReshardingStatus::Idle {
+    // FIXME: this is wrong!!!
+    if want_status == ReshardingStatus::Idle || next_version == curr_version {
         _ = requested_status.changed().await;
         return Ok(());
     }
@@ -1016,13 +1027,16 @@ async fn resharding_loop(
     type Action = ReshardingAction;
     match action {
         Action::TransferEmptyBuckets(TransferEmptyBuckets { state_updates }) => {
+            _ = actual_status.send_modify(|(status, _)| *status = ReshardingStatus::Resharding);
+            tlog!(Info, "resharding_loop_status = 'TransferEmptyBuckets'");
             do_cas_requests(applied, state_updates, timeout)?;
         }
         Action::CopyShardedData(CopyShardedData {
             table_data_by_target,
             state_updates,
         }) => {
-            _ = actual_status.send((ReshardingStatus::Resharding, next_version));
+            _ = actual_status.send_modify(|(status, _)| *status = ReshardingStatus::Resharding);
+            tlog!(Info, "resharding_loop_status = 'CopyShardedData'");
             send_buckets_data_via_rpc(table_data_by_target, timeout).await?;
             do_cas_requests(applied, state_updates, timeout)?;
         }
@@ -1030,20 +1044,29 @@ async fn resharding_loop(
             tables_keys,
             state_updates,
         }) => {
-            _ = actual_status.send((ReshardingStatus::CleaningUp, next_version));
+            _ = actual_status.send_modify(|(status, _)| *status = ReshardingStatus::CleaningUp);
+            tlog!(Info, "resharding_loop_status = 'RemoveCopiedBuckets'");
             remove_buckets_data(&tables_keys)?;
             do_cas_requests(applied, state_updates, timeout)?;
         }
         Action::ActualizeDistributionVersion(ActualizeDistributionVersion { version_bump }) => {
-            do_cas_requests(applied, vec![version_bump], timeout)?;
+            _ = actual_status.send_modify(|(status, _)| *status = ReshardingStatus::CleaningUp);
+            tlog!(
+                Info,
+                "resharding_loop_status = 'ActualizeDistributionVersion'"
+            );
+            do_cas_requests(applied, version_bump.into_iter().collect(), timeout)?;
         }
         Action::GoIdle => {
+            tlog!(Info, "resharding_loop_status = 'GoIdle'");
             // No updates needed, resharding done
             _ = actual_status.send((ReshardingStatus::Idle, next_version));
             state.borrow_mut().copying = vec![];
             return Ok(());
         }
     }
+
+    tlog!(Info, "done action");
 
     // TODO:
     // - send CAS requests to update status in _pico_bucket
@@ -1100,7 +1123,7 @@ struct RemoveCopiedBuckets {
 }
 
 struct ActualizeDistributionVersion {
-    pub version_bump: Dml,
+    pub version_bump: SmallVec<[Dml; 2]>,
 }
 
 fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<ReshardingAction> {
@@ -1117,6 +1140,7 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
         .this_replicaset()
         .current_bucket_distribution_version;
     let target_config_version = topology_ref.this_replicaset().target_config_version;
+    let target_vshard_config_version = topology_ref.this_tier().target_vshard_config_version;
 
     //
     // check if bucket distribution version
@@ -1155,6 +1179,8 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
     }
 
     if ranges_to_copy.is_empty() && ranges_to_clear.is_empty() {
+        let mut dmls = SmallVec::new();
+
         // Bucket states are already up to date, just need to actualize the
         // distribution version
         let dml = Replicasets::dml_update(
@@ -1169,9 +1195,19 @@ fn plan_a_sharding_action(state: &NoYieldsRefCell<ReshardingState>) -> Result<Re
                     target_config_version + 1,
                 )?,
         );
+        dmls.push(dml);
+
+        let dml = Tiers::dml_update(
+            &[my_tier_name],
+            update_ops().into_assign(
+                column_name!(Tier, target_vshard_config_version),
+                target_vshard_config_version + 1,
+            )?,
+        );
+        dmls.push(dml);
 
         return Ok(ReshardingAction::ActualizeDistributionVersion(
-            ActualizeDistributionVersion { version_bump: dml },
+            ActualizeDistributionVersion { version_bump: dmls },
         ));
     }
 
@@ -1863,6 +1899,83 @@ pub fn wait_for_bucket_distribution_version(
         node.wait_index(node.get_index() + 1, timeout)?;
     }
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// vshard adaptors
+////////////////////////////////////////////////////////////////////////////////
+
+/// See vshard/vshard/error.lua
+const VSHARD_WRONG_BUCKET: u32 = 1;
+const VSHARD_NON_MASTER: u32 = 2;
+const VSHARD_TRANSFER_IS_IN_PROGRESS: u32 = 7;
+
+#[inline]
+pub fn bucket_check_state(bucket_id: u64, mode: &str) -> Result<()> {
+    debug_assert!(matches!(mode, "read" | "write"), "{mode}");
+    let node = node::global()?;
+
+    let my_instance_name = node.topology_cache.my_instance_name();
+    let my_replicaset_name = node.topology_cache.my_replicaset_name();
+    let my_tier_name = node.topology_cache.my_tier_name();
+
+    let topology_ref = node.topology_cache.get();
+    let this_replicaset = topology_ref.this_replicaset();
+    let tier_buckets = topology_ref.buckets_info(my_tier_name)?;
+
+    let Some(range) = tier_buckets.ranges.lookup_range(bucket_id) else {
+        return Err(wrong_bucket(bucket_id, "Not found").into());
+    };
+
+    if mode == "read" {
+        if range.can_read_on(my_replicaset_name) {
+            return Ok(());
+        } else {
+            return Err(wrong_bucket(bucket_id, "read is prohibited").into());
+        }
+    } else if !range.can_write_on(my_replicaset_name) {
+        if range.is_transfering_to_or_from(my_replicaset_name) {
+            return Err(transfer_is_in_progress(bucket_id, range.target_replicaset_name()).into());
+        } else {
+            return Err(wrong_bucket(bucket_id, "write is prohibited").into());
+        }
+    } else {
+        let am_master =
+            this_replicaset.effective_master_name().map(AsRef::as_ref) == Some(my_instance_name);
+        if am_master {
+            return Ok(());
+        } else {
+            return Err(non_master(my_instance_name, my_replicaset_name).into());
+        }
+    }
+}
+
+#[track_caller]
+fn wrong_bucket(bucket_id: u64, reason: &str) -> BoxError {
+    BoxError::new(
+        VSHARD_WRONG_BUCKET,
+        format!("Cannot perform action with bucket {bucket_id}, reason: {reason}"),
+    )
+}
+
+#[track_caller]
+fn non_master(instance_name: &str, replicaset_name: &str) -> BoxError {
+    BoxError::new(
+        VSHARD_NON_MASTER,
+        format!("Replica {instance_name} is not a master for replicaset {replicaset_name} anymore"),
+    )
+}
+
+#[track_caller]
+fn transfer_is_in_progress(bucket_id: u64, replicaset_name: &str) -> BoxError {
+    BoxError::new(
+        VSHARD_TRANSFER_IS_IN_PROGRESS,
+        format!("Bucket {bucket_id} is transferring to replicaset {replicaset_name}"),
+    )
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// miscellaneous
+////////////////////////////////////////////////////////////////////////////////
 
 #[inline(always)]
 fn space_from_id(space_id: SpaceId) -> Space {

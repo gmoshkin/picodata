@@ -1717,6 +1717,44 @@ pub(crate) fn setup() {
         },
     );
 
+    luamod_set(
+        &l,
+        "bucket_check_state",
+        indoc! {"
+            pico.bucket_check_state(bucket_id, mode)
+
+            Internal API, see src/luamod.rs for the details.
+
+            Params:
+
+                1. bucket_id (number)
+                2. mode (string)
+        "},
+        tlua::Function::new(|lua: tlua::StaticLua| -> traft::Result<bool> {
+            use tlua::{AsLua, LuaError};
+
+            let bucket_id: u64 = (&lua).read_at(1).map_err(|(_, e)| LuaError::from(e))?;
+            let mode: tlua::StringInLua<_> =
+                (&lua).read_at(2).map_err(|(_, e)| LuaError::from(e))?;
+            let mode = mode.as_ref();
+
+            if let Err(e) = crate::sharding::bucket_check_state(bucket_id, mode) {
+                tlog!(
+                    Info,
+                    "pico.bucket_check_state({bucket_id}, {mode:?}) -> Err({e})"
+                );
+
+                use ::tarantool::error::IntoBoxError;
+                e.set_last_error();
+                return Ok(false);
+            }
+
+            tlog!(Info, "pico.bucket_check_state({bucket_id}, {mode:?}) -> Ok");
+
+            Ok(true)
+        }),
+    );
+
     #[cfg(feature = "error_injection")]
     luamod_set(
         &l,

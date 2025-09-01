@@ -1,4 +1,5 @@
 use crate::config::PicodataConfig;
+use crate::catalog::pico_bucket::BucketRecord;
 use crate::instance::Instance;
 use crate::instance::InstanceName;
 use crate::pico_service::pico_service_password;
@@ -212,6 +213,7 @@ pub struct VshardConfig {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Default, Clone, Debug, PartialEq, tlua::PushInto, tlua::Push, tlua::LuaRead)]
 pub struct ReplicasetSpec {
+    name: String,
     replicas: HashMap<String, ReplicaSpec>,
     weight: Option<Weight>,
 }
@@ -297,6 +299,7 @@ impl VshardConfig {
             let replicaset = sharding
                 .entry(peer.replicaset_uuid.clone())
                 .or_insert_with(|| ReplicasetSpec {
+                    name: r.name.clone().into(),
                     weight: Some(r.weight),
                     ..Default::default()
                 });
@@ -347,5 +350,97 @@ impl VshardConfig {
                 replica.uri.uri = format!("{username}:{password}@{address}");
             }
         }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//
+////////////////////////////////////////////////////////////////////////////////
+
+// XXX: this is temproray code, it's doing very inefficient stuff!
+// Don't write such code in production!!!
+pub fn update_bucket_record(old: Option<&BucketRecord>, new: Option<&BucketRecord>) {
+    match (old, new) {
+        (None, Some(new)) => {
+            let tier_name = &new.tier_name;
+            let new_current = &new.current_replicaset_name;
+            let new_target = new.target_replicaset_name();
+
+            if new.can_read_on(new_current) {
+                bucket_set(tier_name, new.bucket_ids(), new_current);
+            }
+            if new.can_read_on(new_target) {
+                bucket_set(tier_name, new.bucket_ids(), new_target);
+            }
+        }
+        (Some(old), Some(new)) => {
+            let tier_name = &old.tier_name;
+            let old_current = &old.current_replicaset_name;
+            let old_target = old.target_replicaset_name();
+            let new_current = &new.current_replicaset_name;
+            let new_target = new.target_replicaset_name();
+
+            if old.can_read_on(old_current) && !new.can_read_on(old_current) {
+                bucket_reset(tier_name, old.bucket_ids());
+            }
+            if old.can_read_on(old_target) && !new.can_read_on(old_target) {
+                bucket_reset(tier_name, old.bucket_ids());
+            }
+
+            if !old.can_read_on(new_current) && new.can_read_on(new_current) {
+                bucket_set(tier_name, new.bucket_ids(), new_current);
+            }
+            if !old.can_read_on(new_target) && new.can_read_on(new_target) {
+                bucket_set(tier_name, new.bucket_ids(), new_target);
+            }
+        }
+        (Some(old), None) => {
+            let tier_name = &old.tier_name;
+            let old_current = &old.current_replicaset_name;
+            let old_target = old.target_replicaset_name();
+
+            if old.can_read_on(old_current) {
+                bucket_reset(tier_name, old.bucket_ids());
+            }
+            if old.can_read_on(old_target) {
+                bucket_reset(tier_name, old.bucket_ids());
+            }
+
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
+fn bucket_set(tier_name: &str, bucket_ids: std::ops::RangeInclusive<u64>, replicaset_uuid: &str) {
+    use tlua::{Index, Call};
+
+    crate::tlog!(Info, "bucket_set({tier_name:?}, {bucket_ids:?}, {replicaset_uuid:?})");
+
+    let lua = tarantool::lua_state();
+    let pico: tlua::Indexable<_> = lua.get("pico").expect("gotta be there");
+    let get_router_for_tier: tlua::Callable<_> = pico.into_get("get_router_for_tier").expect("gotta be there");
+    let Ok(router) = get_router_for_tier.into_call_with(tier_name) else {
+        return;
+    };
+    let router: tlua::Indexable<_> = router;
+    for bucket_id in bucket_ids {
+        () = router.call_method("_bucket_set", (bucket_id, replicaset_uuid)).expect("I bet it's not gonna fail");
+    }
+}
+
+fn bucket_reset(tier_name: &str, bucket_ids: std::ops::RangeInclusive<u64>) {
+    use tlua::{Index, Call};
+
+    crate::tlog!(Info, "bucket_reset({tier_name:?}, {bucket_ids:?})");
+
+    let lua = tarantool::lua_state();
+    let pico: tlua::Indexable<_> = lua.get("pico").expect("gotta be there");
+    let get_router_for_tier: tlua::Callable<_> = pico.into_get("get_router_for_tier").expect("gotta be there");
+    let Ok(router) = get_router_for_tier.into_call_with(tier_name) else {
+        return;
+    };
+    let router: tlua::Indexable<_> = router;
+    for bucket_id in bucket_ids {
+        () = router.call_method("_bucket_reset", bucket_id).expect("I bet it's not gonna fail");
     }
 }
