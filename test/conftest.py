@@ -657,6 +657,7 @@ class Instance:
     iproto_tls_ca: str | None = None
 
     registry: Optional[Registry] = None
+    cluster: 'Cluster | None' = None
 
     @property
     def instance_dir(self):
@@ -1539,8 +1540,22 @@ class Instance:
                     last_state = state
                     deadline = time.monotonic() + timeout
 
+                last_error = None
+                try:
+                    if self.cluster:
+                        leader_runtime_info = self.cluster.leader().call(".proc_runtime_info")
+                        last_error = leader_runtime_info["internal"]["governor_loop_last_error"]
+                        del leader_runtime_info
+                except Exception:
+                    pass
+
                 # Check state
-                assert state["variant"] == "Online"
+                assert state["variant"] == "Online", f"""Timed out waiting for instance state Online.
+Expected state Online, actual: {state["variant"]}
+Meanwhile the last governor error is:
+---
+{yaml_lib.dump(last_error)}...
+"""
                 if expected_incarnation is not None:
                     assert state["incarnation"] == expected_incarnation
 
@@ -2293,6 +2308,7 @@ class Cluster:
             config_path=self.config_path,
             audit=audit,
             registry=self.registry,
+            cluster=self,
         )
 
         instance.setup_logging(log_to_console, log_to_file, os.getenv("INSTANCE_LOG"))
