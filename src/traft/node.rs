@@ -2308,10 +2308,10 @@ impl NodeImpl {
             sent_count += 1;
         }
 
-        tlog!(
-            Debug,
-            "done sending messages, sent: {sent_count}, skipped: {skip_count}"
-        );
+        // tlog!(
+        //     Debug,
+        //     "done sending messages, sent: {sent_count}, skipped: {skip_count}"
+        // );
     }
 
     fn maybe_send_snapshot_report(&mut self, snapshot_was_handled: bool) {
