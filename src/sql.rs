@@ -3,6 +3,7 @@
 use crate::access_control::access_check_plugin_system;
 use crate::access_control::{validate_password, UserMetadataKind};
 use crate::audit;
+use crate::backoff::SimpleBackoffManager;
 use crate::cas::Predicate;
 use crate::catalog::governor_queue;
 use crate::column_name;
@@ -526,8 +527,47 @@ fn dispatch_bound_statement_impl(
         })??;
 
         if plan.is_dml_on_global_table()? {
-            let res = do_dml_on_global_tbl(query, override_deadline, governor_op_id)?;
-            return Ok(Tuple::new(&(res,))?);
+            let mut backoff = SimpleBackoffManager::new(
+                "global DML retry",
+                Duration::from_millis(100),
+                Duration::from_secs(30),
+            );
+            // Without randomization the `test_global_dml_contention_load`
+            // integration test runs ~5 times slower, because the parallel
+            // workers encounter conflicts at about the same time and thefore
+            // choose the same timeouts. We don't actually expect it to be this
+            // bad in real-life scenarios, but adding randomization may
+            // sometimes help. It should do any harm anyways
+            backoff.randomize = true;
+            // Golden ratio, because multiplying by 2 makes it grow too fast for this case
+            backoff.multiplier_coefficient = 1.6180339887;
+            loop {
+                let res = do_dml_on_global_tbl(&mut query, override_deadline, governor_op_id);
+                let res = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if e.is_retriable() {
+                            metrics::record_sql_global_dml_query_retries_total();
+
+                            backoff.handle_failure();
+                            let timeout = backoff.timeout();
+
+                            tlog!(
+                                Warning,
+                                "global DML failed: {e}, retrying in {timeout:.02?}..."
+                            );
+                            tarantool::fiber::sleep(timeout);
+
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                };
+
+                metrics::record_sql_global_dml_query_total();
+
+                return Ok(Tuple::new(&(res,))?);
+            }
         }
 
         // TODO: Query::dispatch should support passing an explicit timeout
@@ -2483,7 +2523,7 @@ pub unsafe extern "C" fn proc_sql_execute(
 // convert virtual table to a batch of DML ops and apply it via
 // CAS. No retries are made in case of CAS error.
 fn do_dml_on_global_tbl(
-    mut query: ExecutingQuery<RouterRuntime>,
+    query: &mut ExecutingQuery<RouterRuntime>,
     override_deadline: Option<Instant>,
     governor_op_id: Option<u64>,
 ) -> traft::Result<ConsumerResult> {
@@ -2518,7 +2558,10 @@ fn do_dml_on_global_tbl(
 
         let motion_id = ir.get_relational_child(top, 0)?;
         let slices = ir.calculate_slices(motion_id)?;
-        query.materialize_subtree(slices.into(), None, false)?;
+        // Pass `clone_subtree=true`, so that the IR plan is left unchanged and
+        // we could rerun the query again in case there's a retriable CAS error later
+        let clone_subtree = true;
+        query.materialize_subtree(slices.into(), None, clone_subtree)?;
 
         let exec_plan = query.get_mut_exec_plan();
         let vtable = exec_plan
