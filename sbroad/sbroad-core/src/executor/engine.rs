@@ -359,6 +359,8 @@ pub trait Router: QueryCache {
 
     /// Dispatch a sql query to the shards in cluster and get the results.
     ///
+    /// If `clone_subtree` is false then a subtree of `plan` starting from `top_id` will be removed from `plan`.
+    ///
     /// # Errors
     /// - internal executor errors
     fn dispatch(
@@ -367,9 +369,12 @@ pub trait Router: QueryCache {
         top_id: NodeId,
         buckets: &Buckets,
         return_format: DispatchReturnFormat,
+        clone_subtree: bool,
     ) -> Result<Box<dyn Any>, SbroadError>;
 
     /// Materialize result motion node to virtual table
+    ///
+    /// If `clone_subtree` is false then a subtree of `plan` starting from `top_id` will be removed from `plan`.
     ///
     /// # Errors
     /// - internal executor errors
@@ -378,6 +383,7 @@ pub trait Router: QueryCache {
         plan: &mut ExecutionPlan,
         motion_node_id: &NodeId,
         buckets: &Buckets,
+        clone_subtree: bool,
     ) -> Result<VirtualTable, SbroadError>;
 
     /// Get tier name to which the coordinator belongs
@@ -411,12 +417,15 @@ pub trait Router: QueryCache {
     /// 2.) In case we met under VALUES smth different from constants we execute local
     ///     SQL on the router and fill the vtable with result.
     ///
+    /// If `clone_subtree` is false then a subtree of `plan` starting from `top_id` will be removed from `plan`.
+    ///
     /// # Errors
     /// - Values of inconsistent types met.
     fn materialize_values(
         &self,
         exec_plan: &mut ExecutionPlan,
         values_id: NodeId,
+        clone_subtree: bool,
     ) -> Result<VirtualTable, SbroadError>;
 
     /// Determines whether audit logging should be performed for the given query plan.

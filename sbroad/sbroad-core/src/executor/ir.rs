@@ -359,8 +359,16 @@ impl ExecutionPlan {
     ///
     /// # Panics
     /// - Plan is in invalid state
-    #[allow(clippy::too_many_lines)]
+    #[inline]
     pub fn take_subtree(&mut self, subtree_id: NodeId) -> Result<Self, SbroadError> {
+        self.take_or_clone_subtree(subtree_id, false)
+    }
+
+    pub fn take_or_clone_subtree(
+        &mut self,
+        subtree_id: NodeId,
+        clone: bool,
+    ) -> Result<Self, SbroadError> {
         // Get the subtree nodes indexes.
         let plan = self.get_ir_plan();
         let top_id = plan.get_top()?;
@@ -442,8 +450,8 @@ impl ExecutionPlan {
 
             // Replace the node with some invalid value.
             let node = mut_plan.get_node(node_id)?;
-            let mut node: NodeOwned = if nodes_to_save.contains(&node_id) {
-                node.into_owned()
+            let mut node: NodeOwned = if clone || nodes_to_save.contains(&node_id) {
+                node.to_owned()
             } else {
                 mut_plan.replace_with_stub(node_id)
             };

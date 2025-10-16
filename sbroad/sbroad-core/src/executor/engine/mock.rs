@@ -1711,6 +1711,7 @@ impl Router for RouterRuntimeMock {
         top_id: NodeId,
         buckets: &Buckets,
         _return_format: DispatchReturnFormat,
+        clone_subtree: bool,
     ) -> Result<Box<dyn Any>, SbroadError> {
         let mut result = ProducerResult::new();
         let new_plan = plan.take_subtree(top_id)?;

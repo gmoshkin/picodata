@@ -858,6 +858,7 @@ pub fn dispatch_impl(
     top_id: NodeId,
     buckets: &Buckets,
     return_format: DispatchReturnFormat,
+    clone_subtree: bool,
 ) -> Result<Box<dyn Any>, SbroadError> {
     debug!(
         Option::from("dispatch"),
@@ -868,7 +869,7 @@ pub fn dispatch_impl(
         return empty_query_response();
     }
 
-    let sub_plan = plan.take_subtree(top_id)?;
+    let sub_plan = plan.take_or_clone_subtree(top_id, clone_subtree)?;
 
     let tier = {
         match sub_plan.get_ir_plan().tier.as_ref() {
@@ -959,6 +960,7 @@ pub fn materialize_values(
     runtime: &impl Router,
     exec_plan: &mut ExecutionPlan,
     values_id: NodeId,
+    clone_subtree: bool,
 ) -> Result<VirtualTable, SbroadError> {
     let child_node = exec_plan.get_ir_plan().get_node(values_id)?;
 
@@ -1055,6 +1057,7 @@ pub fn materialize_values(
                 values_id,
                 &Buckets::Any,
                 DispatchReturnFormat::Inner,
+                clone_subtree,
             )?
             .downcast::<ProducerResult>()
             .expect("must've failed earlier")
@@ -1083,6 +1086,7 @@ pub fn materialize_motion(
     plan: &mut ExecutionPlan,
     motion_node_id: NodeId,
     buckets: &Buckets,
+    clone_subtree: bool,
 ) -> Result<VirtualTable, SbroadError> {
     let top_id = plan.get_motion_subtree_root(motion_node_id)?;
 
@@ -1104,7 +1108,13 @@ pub fn materialize_motion(
     let columns = vtable_columns(plan.get_ir_plan(), top_id)?;
 
     // Dispatch the motion subtree (it will be replaced with invalid values).
-    let result = runtime.dispatch(plan, top_id, buckets, DispatchReturnFormat::Inner)?;
+    let result = runtime.dispatch(
+        plan,
+        top_id,
+        buckets,
+        DispatchReturnFormat::Inner,
+        clone_subtree,
+    )?;
 
     let mut vtable = if plan.get_ir_plan().is_raw_explain() {
         let explain = *result.downcast::<String>().expect("must've failed earlier");

@@ -334,8 +334,9 @@ impl Router for RouterRuntime {
         plan: &mut sbroad::executor::ir::ExecutionPlan,
         motion_node_id: &NodeId,
         buckets: &sbroad::executor::bucket::Buckets,
+        clone_subtree: bool,
     ) -> Result<sbroad::executor::vtable::VirtualTable, SbroadError> {
-        materialize_motion(self, plan, *motion_node_id, buckets)
+        materialize_motion(self, plan, *motion_node_id, buckets, clone_subtree)
     }
 
     fn dispatch(
@@ -344,8 +345,9 @@ impl Router for RouterRuntime {
         top_id: NodeId,
         buckets: &sbroad::executor::bucket::Buckets,
         return_format: DispatchReturnFormat,
+        clone_subtree: bool,
     ) -> Result<Box<dyn std::any::Any>, SbroadError> {
-        dispatch_impl(self, plan, top_id, buckets, return_format)
+        dispatch_impl(self, plan, top_id, buckets, return_format, clone_subtree)
     }
 
     fn explain_format(&self, explain: SmolStr) -> Result<Box<dyn std::any::Any>, SbroadError> {
@@ -385,8 +387,9 @@ impl Router for RouterRuntime {
         &self,
         exec_plan: &mut ExecutionPlan,
         values_id: NodeId,
+        clone_subtree: bool,
     ) -> Result<VirtualTable, SbroadError> {
-        materialize_values(self, exec_plan, values_id)
+        materialize_values(self, exec_plan, values_id, clone_subtree)
     }
 
     fn is_audit_enabled(&self, plan: &Plan) -> Result<bool, SbroadError> {

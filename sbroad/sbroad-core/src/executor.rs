@@ -137,6 +137,7 @@ where
         &mut self,
         slices: Slices,
         explain_data: Option<&mut Vec<String>>,
+        clone_subtree: bool,
     ) -> Result<(), SbroadError> {
         let tier = self.exec_plan.get_ir_plan().tier.as_ref();
         // all tables from one tier, so we can use corresponding vshard object
@@ -163,9 +164,11 @@ where
                                 .get_relation_node(motion_child_id)?;
 
                             if matches!(motion_child, Relational::Values { .. }) {
-                                let virtual_table = self
-                                    .coordinator
-                                    .materialize_values(&mut self.exec_plan, motion_child_id)?;
+                                let virtual_table = self.coordinator.materialize_values(
+                                    &mut self.exec_plan,
+                                    motion_child_id,
+                                    clone_subtree,
+                                )?;
                                 self.exec_plan.set_motion_vtable(
                                     motion_id,
                                     virtual_table,
@@ -197,6 +200,7 @@ where
                     &mut self.exec_plan,
                     motion_id,
                     &buckets,
+                    clone_subtree,
                 )?;
 
                 if self.exec_plan.get_ir_plan().is_raw_explain() {
@@ -246,7 +250,7 @@ where
 
         let mut explain_vec = Vec::new();
         let slices = self.exec_plan.get_ir_plan().clone_slices();
-        self.materialize_subtree(slices, Some(&mut explain_vec))?;
+        self.materialize_subtree(slices, Some(&mut explain_vec), true)?;
         let ir_plan = self.exec_plan.get_ir_plan();
         let top_id = ir_plan.get_top()?;
         if ir_plan.get_relation_node(top_id)?.is_motion() {
@@ -267,6 +271,7 @@ where
             top_id,
             &buckets,
             engine::DispatchReturnFormat::Tuple,
+            false,
         )?;
         if self.exec_plan.get_ir_plan().is_raw_explain() {
             let explain_res = res.downcast::<String>().map_err(|e| {
