@@ -316,7 +316,7 @@ impl fmt::Display for TypeError {
 impl std::error::Error for TypeError {}
 
 /// Types of error
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum SbroadError {
     /// DoSkip is a special case of an error - nothing bad had happened, the target node doesn't contain
     /// anything interesting for us, skip it without any serious error.
@@ -330,7 +330,11 @@ pub enum SbroadError {
     FailedTo(Action, Option<Entity>, SmolStr),
     /// Object is invalid.
     /// Second param represents description and can be empty (None).
-    Invalid(Entity, Option<SmolStr>),
+    Invalid {
+        entity: Entity,
+        description: Option<SmolStr>,
+        backtrace: std::backtrace::Backtrace,
+    },
     LuaError(SmolStr),
     /// Object not found.
     /// Second param represents description or name that let to identify object.
@@ -357,6 +361,70 @@ pub enum SbroadError {
     Other(SmolStr),
 }
 
+impl std::cmp::PartialEq for SbroadError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DoSkip, Self::DoSkip) => true,
+            (Self::OutdatedStorageSchema, Self::OutdatedStorageSchema) => true,
+            (Self::UseOfBothParamsStyles, Self::UseOfBothParamsStyles) => true,
+            (Self::DuplicatedValue(lhs), Self::DuplicatedValue(rhs))
+            | (Self::LuaError(lhs), Self::LuaError(rhs))
+            | (Self::UnexpectedNumberOfValues(lhs), Self::UnexpectedNumberOfValues(rhs))
+            | (Self::GlobalDml(lhs), Self::GlobalDml(rhs))
+            | (Self::DispatchError(lhs), Self::DispatchError(rhs))
+            | (Self::Other(lhs), Self::Other(rhs)) => lhs == rhs,
+            (Self::TypeSystemError(lhs), Self::TypeSystemError(rhs)) => lhs == rhs,
+            (Self::TypeError(lhs), Self::TypeError(rhs)) => lhs == rhs,
+            (
+                Self::FailedTo(lhs_action, lhs_entity, lhs_description),
+                Self::FailedTo(rhs_action, rhs_entity, rhs_description),
+            ) => {
+                (lhs_action, lhs_entity, lhs_description)
+                    == (rhs_action, rhs_entity, rhs_description)
+            }
+            (
+                Self::Invalid {
+                    entity: lhs_entity,
+                    description: lhs_description,
+                    ..
+                },
+                Self::Invalid {
+                    entity: rhs_entity,
+                    description: rhs_description,
+                    ..
+                },
+            ) => (lhs_entity, lhs_description) == (rhs_entity, rhs_description),
+            (
+                Self::NotFound(lhs_entity, lhs_description),
+                Self::NotFound(rhs_entity, rhs_description),
+            ) => (lhs_entity, lhs_description) == (rhs_entity, rhs_description),
+            (
+                Self::NotImplemented(lhs_entity, lhs_description),
+                Self::NotImplemented(rhs_entity, rhs_description),
+            ) => (lhs_entity, lhs_description) == (rhs_entity, rhs_description),
+            (
+                Self::ParsingError(lhs_entity, lhs_description),
+                Self::ParsingError(rhs_entity, rhs_description),
+            ) => (lhs_entity, lhs_description) == (rhs_entity, rhs_description),
+            (
+                Self::Unsupported(lhs_entity, lhs_description),
+                Self::Unsupported(rhs_entity, rhs_description),
+            ) => (lhs_entity, lhs_description) == (rhs_entity, rhs_description),
+            (_, _) => false,
+        }
+    }
+}
+
+impl SbroadError {
+    pub fn Invalid(entity: Entity, description: Option<SmolStr>) -> Self {
+        Self::Invalid {
+            entity,
+            description,
+            backtrace: std::backtrace::Backtrace::capture(),
+        }
+    }
+}
+
 impl fmt::Display for SbroadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let p: SmolStr = match self {
@@ -367,9 +435,15 @@ impl fmt::Display for SbroadError {
                 None => format_smolstr!("failed to {a} {s}"),
             },
             SbroadError::GlobalDml(s) => format_smolstr!("dml operation on global tbl: {s}"),
-            SbroadError::Invalid(e, s) => match s {
-                Some(msg) => format_smolstr!("invalid {e}: {msg}"),
-                None => format_smolstr!("invalid {e}"),
+            SbroadError::Invalid {
+                entity,
+                description,
+                backtrace,
+            } => match description {
+                Some(description) => {
+                    format_smolstr!("invalid {entity}: {description}\n{backtrace}")
+                }
+                None => format_smolstr!("invalid {entity}\n{backtrace}"),
             },
             SbroadError::NotFound(e, s) => format_smolstr!("{e} {s} not found"),
             SbroadError::NotImplemented(e, s) => format_smolstr!("{e} {s} not implemented"),

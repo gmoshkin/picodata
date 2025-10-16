@@ -75,13 +75,19 @@ impl Display for ArenaType {
 }
 
 #[allow(clippy::module_name_repetitions)]
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, Hash, Copy)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize, Hash, Copy)]
 pub struct NodeId {
     pub offset: u32,
     pub arena_type: ArenaType,
 }
 
 impl Display for NodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.offset, self.arena_type)
+    }
+}
+
+impl std::fmt::Debug for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}{}", self.offset, self.arena_type)
     }
@@ -1321,7 +1327,7 @@ impl From<Union> for NodeAligned {
 }
 
 #[allow(clippy::module_name_repetitions)]
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Node32 {
     Invalid(Invalid),
     Union(Union),
@@ -1352,6 +1358,52 @@ pub enum Node32 {
     Constant(Constant),
     Timestamp(Timestamp),
     // end the section to allow in-place swapping with Constant using the replace32()
+}
+
+impl std::fmt::Debug for Node32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(Invalid) => f.write_str("INVALID"),
+            Self::Union(Union {
+                left,
+                right,
+                output,
+            }) => {
+                write!(f, "Union(left: {left}, right: {right}, output: {output})")
+            }
+            Self::CountAsterisk(CountAsterisk {}) => f.write_str("COUNT(*)"),
+            Self::Unary(UnaryExpr { op, child }) => write!(f, "Unary({op} {child})"),
+            Self::Concat(Concat { left, right }) => write!(f, "Concat({left}, {right})"),
+            Self::Like(Like {
+                left,
+                right,
+                escape,
+            }) => write!(f, "Like({left}, {right}, {escape})"),
+            Self::Bool(BoolExpr { left, op, right }) => write!(f, "Bool({left}, {op}, {right})"),
+            Self::Alias(Alias { name, child }) => write!(f, "Alias({name:?}, {child})"),
+            Self::Constant(Constant { value }) => write!(f, "{value:?}"),
+            Self::Limit(inner) => write!(f, "{inner:?}"),
+            Self::Arithmetic(ArithmeticExpr { left, op, right }) => {
+                write!(f, "Arithmetic({left}, {op}, {right})")
+            }
+            Self::Trim(inner) => write!(f, "{inner:?}"),
+            Self::Index(inner) => write!(f, "{inner:?}"),
+            Self::Cast(inner) => write!(f, "{inner:?}"),
+            Self::Except(inner) => write!(f, "{inner:?}"),
+            Self::Intersect(inner) => write!(f, "{inner:?}"),
+            Self::SelectWithoutScan(inner) => write!(f, "{inner:?}"),
+            Self::UnionAll(inner) => write!(f, "{inner:?}"),
+            Self::Values(inner) => write!(f, "{inner:?}"),
+            Self::Deallocate(inner) => write!(f, "{inner:?}"),
+            Self::Tcl(inner) => write!(f, "{inner:?}"),
+            Self::CreateSchema => write!(f, "CreateSchema"),
+            Self::DropSchema => write!(f, "DropSchema"),
+            Self::SubQueryReference(inner) => write!(f, "{inner:?}"),
+            Self::Backup(inner) => write!(f, "{inner:?}"),
+            Self::Parameter(inner) => write!(f, "{inner:?}"),
+            Self::Timestamp(inner) => write!(f, "{inner:?}"),
+        }
+    }
 }
 
 impl Node32 {
@@ -1398,7 +1450,7 @@ impl Node32 {
 }
 
 #[allow(clippy::module_name_repetitions)]
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Node64 {
     ScanCte(ScanCte),
     Case(Case),
@@ -1424,6 +1476,53 @@ pub enum Node64 {
     Invalid(Invalid),
     Over(Over),
     TruncateTable(TruncateTable),
+}
+
+impl std::fmt::Debug for Node64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScanCte(inner) => write!(f, "{inner:?}"),
+            Self::Case(inner) => write!(f, "{inner:?}"),
+            Self::Projection(Projection {
+                children,
+                windows,
+                output,
+                is_distinct,
+            }) => {
+                write!(f, "Projection({children:?} -> {output}")?;
+                if !windows.is_empty() {
+                    write!(f, " windows: {windows:?}")?;
+                }
+                if *is_distinct {
+                    write!(f, " [is_distinct]")?;
+                }
+                write!(f, ")")
+            }
+            Self::Selection(inner) => write!(f, "{inner:?}"),
+            Self::Having(inner) => write!(f, "{inner:?}"),
+            Self::ValuesRow(inner) => write!(f, "{inner:?}"),
+            Self::OrderBy(inner) => write!(f, "{inner:?}"),
+            Self::Procedure(inner) => write!(f, "{inner:?}"),
+            Self::Join(inner) => write!(f, "{inner:?}"),
+            Self::Row(Row { list, distribution }) => {
+                write!(f, "Row({list:?}, {distribution:?})")
+            }
+            Self::Delete(inner) => write!(f, "{inner:?}"),
+            Self::ScanRelation(inner) => write!(f, "{inner:?}"),
+            Self::ScanSubQuery(inner) => write!(f, "{inner:?}"),
+            Self::DropRole(inner) => write!(f, "{inner:?}"),
+            Self::DropUser(inner) => write!(f, "{inner:?}"),
+            Self::CreateRole(inner) => write!(f, "{inner:?}"),
+            Self::DropTable(inner) => write!(f, "{inner:?}"),
+            Self::DropIndex(inner) => write!(f, "{inner:?}"),
+            Self::GroupBy(inner) => write!(f, "{inner:?}"),
+            Self::SetParam(inner) => write!(f, "{inner:?}"),
+            Self::SetTransaction(inner) => write!(f, "{inner:?}"),
+            Self::Invalid(inner) => write!(f, "{inner:?}"),
+            Self::Over(inner) => write!(f, "{inner:?}"),
+            Self::TruncateTable(inner) => write!(f, "{inner:?}"),
+        }
+    }
 }
 
 impl Node64 {
@@ -1467,7 +1566,7 @@ impl Node64 {
 }
 
 #[allow(clippy::module_name_repetitions)]
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Node96 {
     Reference(Reference),
     Invalid(Invalid),
@@ -1479,6 +1578,41 @@ pub enum Node96 {
     DisablePlugin(DisablePlugin),
     DropPlugin(DropPlugin),
     AuditPolicy(AuditPolicy),
+}
+
+impl std::fmt::Debug for Node96 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reference(Reference {
+                target,
+                position,
+                col_type,
+                asterisk_source,
+                is_system,
+            }) => {
+                write!(f, "Reference({target:?}, {position}")?;
+                if let Some(ty) = col_type.get() {
+                    write!(f, " ::{ty}")?;
+                }
+                if let Some(asterisk_source) = asterisk_source {
+                    write!(f, " [asterisk_source: {asterisk_source:?}]")?;
+                }
+                if *is_system {
+                    write!(f, " [is_system]")?;
+                }
+                write!(f, ")")
+            }
+            Self::Invalid(inner) => write!(f, "{inner:?}"),
+            Self::ScalarFunction(inner) => write!(f, "{inner:?}"),
+            Self::DropProc(inner) => write!(f, "{inner:?}"),
+            Self::Insert(inner) => write!(f, "{inner:?}"),
+            Self::CreatePlugin(inner) => write!(f, "{inner:?}"),
+            Self::EnablePlugin(inner) => write!(f, "{inner:?}"),
+            Self::DisablePlugin(inner) => write!(f, "{inner:?}"),
+            Self::DropPlugin(inner) => write!(f, "{inner:?}"),
+            Self::AuditPolicy(inner) => write!(f, "{inner:?}"),
+        }
+    }
 }
 
 impl Node96 {
